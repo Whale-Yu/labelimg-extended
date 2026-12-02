@@ -3,6 +3,8 @@ import io
 import math
 import os
 
+from libs.annotation_review import is_pending
+
 try:
     from PyQt5.QtGui import QImageReader
 except ImportError:
@@ -58,6 +60,7 @@ def analyze_yolo_dataset(image_paths, label_dir, class_names,
     pixel_heights = []
     pixel_areas = []
     annotated_images = 0
+    ai_pending_images = 0
     object_images = 0
     negative_images = 0
     total_boxes = 0
@@ -111,6 +114,8 @@ def analyze_yolo_dataset(image_paths, label_dir, class_names,
         label_path = os.path.join(
             label_directory_for_image(image_path), stem + '.txt')
         if not os.path.isfile(label_path):
+            if is_pending(label_path):
+                ai_pending_images += 1
             continue
 
         annotated_images += 1
@@ -249,9 +254,11 @@ def analyze_yolo_dataset(image_paths, label_dir, class_names,
         'summary': {
             'images': total_images,
             'annotated_images': annotated_images,
+            'ai_pending_images': ai_pending_images,
             'object_images': object_images,
             'negative_images': negative_images,
-            'unannotated_images': total_images - annotated_images,
+            'unannotated_images': (
+                total_images - annotated_images - ai_pending_images),
             'boxes': total_boxes,
             'classes': len(class_names),
             'avg_boxes_per_image': (

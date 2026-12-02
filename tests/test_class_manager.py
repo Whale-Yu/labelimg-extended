@@ -6,6 +6,7 @@ from unittest import TestCase, mock
 
 from libs.yolo_class_manager import (
     YoloClassManagementError, YoloClassManager)
+from libs.annotation_review import pending_annotation_path
 
 
 class TestYoloClassManager(TestCase):
@@ -19,6 +20,23 @@ class TestYoloClassManager(TestCase):
     def read(path):
         with io.open(path, 'r', encoding='utf-8', newline='') as stream:
             return stream.read()
+
+    def test_pending_labels_participate_in_class_safety_and_transfer(self):
+        with tempfile.TemporaryDirectory() as label_dir:
+            classes_path = os.path.join(label_dir, 'classes.txt')
+            pending_path = pending_annotation_path(
+                os.path.join(label_dir, 'pending.txt'))
+            self.write(classes_path, 'A\nB\n')
+            self.write(pending_path, '0 0.5 0.5 0.2 0.2\n')
+
+            manager = YoloClassManager(label_dir)
+            self.assertEqual(manager.counts, [1, 0])
+            with self.assertRaises(YoloClassManagementError):
+                manager.delete_plan(0)
+
+            manager.transfer(0, 1)
+            self.assertTrue(self.read(pending_path).startswith('1 '))
+            self.assertEqual(manager.counts, [0, 1])
 
     def test_transfer_then_delete_empty_class_and_renumber(self):
         with tempfile.TemporaryDirectory() as root_dir:

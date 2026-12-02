@@ -5,6 +5,8 @@ import os
 import re
 import shutil
 
+from libs.annotation_review import PENDING_SUFFIX
+
 
 class YoloClassManagementError(Exception):
     pass
@@ -47,7 +49,8 @@ class YoloClassManager(object):
         self.label_files = sorted(
             os.path.join(self.label_dir, name)
             for name in os.listdir(self.label_dir)
-            if name.lower().endswith('.txt')
+            if (name.lower().endswith('.txt') or
+                name.lower().endswith('.txt' + PENDING_SUFFIX))
             and name.lower() != 'classes.txt')
         self._file_class_ids = {}
 

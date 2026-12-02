@@ -40,9 +40,13 @@ class AutoAnnotatePanel(QWidget):
     """Configure + run detection, review the proposals, approve."""
 
     run_requested = pyqtSignal(dict)
+    batch_requested = pyqtSignal(dict)
     cancel_requested = pyqtSignal()
     approve_requested = pyqtSignal(list)
+    approve_next_requested = pyqtSignal(list)
     discard_requested = pyqtSignal()
+    review_requested = pyqtSignal()
+    review_next_requested = pyqtSignal()
     proposal_selected = pyqtSignal(int)
 
     def __init__(self, parent=None):
@@ -82,10 +86,16 @@ class AutoAnnotatePanel(QWidget):
         params_layout.addWidget(self.text_threshold_spin)
 
         self.run_button = QPushButton(u'Run Detection / 运行检测')
+        self.batch_button = QPushButton(
+            u'Batch Unannotated / 批量标注未标注图片')
+        self.batch_button.setToolTip(
+            u'Run on every unannotated image in the current file list. '
+            u'Results are saved as AI Pending and must be reviewed.')
         self.cancel_button = QPushButton(u'Cancel / 取消')
         self.cancel_button.setEnabled(False)
         run_layout = QHBoxLayout()
         run_layout.addWidget(self.run_button, 1)
+        run_layout.addWidget(self.batch_button, 1)
         run_layout.addWidget(self.cancel_button)
 
         self.status_label = QLabel(u'Open an image, then run detection.')
@@ -114,12 +124,28 @@ class AutoAnnotatePanel(QWidget):
         self.table.setMinimumHeight(120)
 
         self.approve_button = QPushButton(u'Approve Checked / 采纳勾选')
+        self.approve_next_button = QPushButton(
+            u'Approve + Save + Next / 采纳保存并下一张')
         self.discard_button = QPushButton(u'Discard All / 全部丢弃')
+        self.review_button = QPushButton(
+            u'Confirm Image Reviewed / 确认本图已审核')
+        self.review_next_button = QPushButton(
+            u'Confirm + Next / 确认审核并下一张')
+        self.review_button.setToolTip(
+            u'After checking and editing every box, mark this AI result as '
+            u'a reviewed annotation.')
         self.approve_button.setEnabled(False)
+        self.approve_next_button.setEnabled(False)
         self.discard_button.setEnabled(False)
+        self.review_button.setEnabled(False)
+        self.review_next_button.setEnabled(False)
         action_layout = QHBoxLayout()
         action_layout.addWidget(self.approve_button, 1)
+        action_layout.addWidget(self.approve_next_button, 1)
         action_layout.addWidget(self.discard_button, 1)
+        review_layout = QHBoxLayout()
+        review_layout.addWidget(self.review_button, 1)
+        review_layout.addWidget(self.review_next_button, 1)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -130,11 +156,17 @@ class AutoAnnotatePanel(QWidget):
         layout.addWidget(self.status_label)
         layout.addWidget(self.table, 1)
         layout.addLayout(action_layout)
+        layout.addLayout(review_layout)
 
         self.run_button.clicked.connect(self._emit_run)
+        self.batch_button.clicked.connect(self._emit_batch)
         self.cancel_button.clicked.connect(self.cancel_requested.emit)
         self.approve_button.clicked.connect(self._emit_approve)
+        self.approve_next_button.clicked.connect(self._emit_approve_next)
         self.discard_button.clicked.connect(self.discard_requested.emit)
+        self.review_button.clicked.connect(self.review_requested.emit)
+        self.review_next_button.clicked.connect(
+            self.review_next_requested.emit)
         self.table.itemSelectionChanged.connect(
             self._on_selection_changed)
 
@@ -147,8 +179,14 @@ class AutoAnnotatePanel(QWidget):
             'text_threshold': self.text_threshold_spin.value(),
         })
 
+    def _emit_batch(self):
+        self.batch_requested.emit(self.get_params())
+
     def _emit_approve(self):
         self.approve_requested.emit(self.checked_indices())
+
+    def _emit_approve_next(self):
+        self.approve_next_requested.emit(self.checked_indices())
 
     def _on_selection_changed(self):
         if self._updating:
@@ -172,7 +210,12 @@ class AutoAnnotatePanel(QWidget):
     def set_running(self, running):
         """Toggle Run/Cancel only; approval buttons follow set_proposals."""
         self.run_button.setEnabled(not running)
+        self.batch_button.setEnabled(not running)
         self.cancel_button.setEnabled(running)
+
+    def set_review_pending(self, pending):
+        self.review_button.setEnabled(bool(pending))
+        self.review_next_button.setEnabled(bool(pending))
 
     def set_status(self, text, state='neutral'):
         colors = {
@@ -223,6 +266,7 @@ class AutoAnnotatePanel(QWidget):
             self._updating = False
         self.table.setEnabled(bool(records))
         self.approve_button.setEnabled(bool(records))
+        self.approve_next_button.setEnabled(bool(records))
         self.discard_button.setEnabled(bool(records))
 
     def checked_indices(self):
@@ -242,5 +286,6 @@ class AutoAnnotatePanel(QWidget):
             self._updating = False
         self.table.setEnabled(False)
         self.approve_button.setEnabled(False)
+        self.approve_next_button.setEnabled(False)
         self.discard_button.setEnabled(False)
         self.proposal_selected.emit(-1)

@@ -4,13 +4,17 @@ from unittest import TestCase, mock
 
 from PyQt5.QtCore import QEventLoop, Qt, QTimer
 from PyQt5.QtGui import QImage
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QMessageBox
 
 from labelImg import MainWindow
 from libs.constants import FORMAT_YOLO
 
 import libs.auto_annotate as auto_annotate
-from libs.auto_annotate import AutoAnnotateWorker, build_proposal_records
+from libs.auto_annotate import (
+    AutoAnnotateWorker, BatchAutoAnnotateWorker, build_proposal_records)
+from libs.annotation_review import (
+    STATE_FILENAME, is_pending, load_review_state, mark_reviewed,
+    pending_annotation_path)
 from libs.zero_shot_detector import ZeroShotDetectorError
 
 
@@ -106,6 +110,75 @@ class TestAutoAnnotateWorker(TestCase):
         worker.cancel()
         worker.run()
         self.assertEqual(cancelled, [True])
+
+
+class TestBatchAutoAnnotateWorker(TestCase):
+
+    def test_pending_extension_survives_corrupt_optional_sidecar(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            annotation_path = os.path.join(root_dir, 'sample.txt')
+            with open(pending_annotation_path(annotation_path), 'w') as stream:
+                stream.write('')
+            with open(os.path.join(root_dir, STATE_FILENAME), 'w') as stream:
+                stream.write('{not-json')
+            self.assertTrue(is_pending(annotation_path))
+            self.assertTrue(mark_reviewed(annotation_path))
+            self.assertTrue(os.path.isfile(annotation_path))
+            self.assertFalse(is_pending(annotation_path))
+
+    def test_writes_provisional_yolo_labels_and_review_sidecar(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            image_path = os.path.join(root_dir, 'sample.png')
+            annotation_path = os.path.join(root_dir, 'labels', 'sample.txt')
+            image = QImage(100, 80, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+            worker = BatchAutoAnnotateWorker(
+                [{'image_path': image_path,
+                  'annotation_path': annotation_path}],
+                ['person'], class_list=['existing', 'person'])
+            finished = []
+            worker.finished.connect(finished.append)
+
+            with mock.patch('libs.auto_annotate.detect_objects',
+                            return_value=[DETECTIONS[0]]) as detector, \
+                    mock.patch('libs.auto_annotate._load_model',
+                               return_value=None):
+                worker.run()
+
+            self.assertEqual(len(finished), 1)
+            self.assertEqual(len(finished[0]['completed']), 1)
+            self.assertTrue(is_pending(annotation_path))
+            self.assertFalse(os.path.exists(annotation_path))
+            self.assertEqual(detector.call_args.args[1], ['person'])
+            with open(pending_annotation_path(annotation_path)) as stream:
+                rows = stream.read().splitlines()
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0].startswith('1 0.350000 0.387500 '))
+            with open(os.path.join(root_dir, 'labels', 'classes.txt')) as stream:
+                self.assertEqual(stream.read(), 'existing\nperson\n')
+            state = load_review_state(os.path.dirname(annotation_path))
+            self.assertEqual(state['pending']['sample.txt']['boxes'], 1)
+
+    def test_empty_detection_is_pending_not_confirmed_negative(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            image_path = os.path.join(root_dir, 'empty.png')
+            annotation_path = os.path.join(root_dir, 'empty.txt')
+            image = QImage(20, 10, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+            worker = BatchAutoAnnotateWorker(
+                [{'image_path': image_path,
+                  'annotation_path': annotation_path}], ['target'])
+            with mock.patch('libs.auto_annotate.detect_objects',
+                            return_value=[]), \
+                    mock.patch('libs.auto_annotate._load_model',
+                               return_value=None):
+                worker.run()
+            self.assertFalse(os.path.exists(annotation_path))
+            self.assertEqual(
+                os.path.getsize(pending_annotation_path(annotation_path)), 0)
+            self.assertTrue(is_pending(annotation_path))
 
 
 class TestMainWindowAutoAnnotateFlow(TestCase):
@@ -227,6 +300,76 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertFalse(self.win.dirty)
         self.assertFalse(os.path.exists(
             os.path.join(self.label_dir, 'a.txt')))
+
+    def test_approve_save_next_keeps_plain_approve_non_navigating(self):
+        second_path = os.path.join(self.image_dir, 'b.png')
+        image = QImage(100, 80, QImage.Format_RGB32)
+        image.fill(0)
+        self.assertTrue(image.save(second_path))
+        self.win.import_dir_images(self.image_dir)
+        first_path = self.win.file_path
+
+        self._run_detection_and_wait([DETECTIONS[0]])
+        self.panel.approve_button.click()
+        self.assertEqual(self.win.file_path, first_path)
+        self.assertTrue(self.win.dirty)
+        self.win.set_clean()
+        self.win.load_file(first_path)
+
+        self._run_detection_and_wait([DETECTIONS[0]])
+        self.panel.approve_next_button.click()
+        self.assertTrue(os.path.isfile(os.path.join(self.label_dir, 'a.txt')))
+        self.assertEqual(self.win.file_path, second_path)
+
+    def test_batch_creates_pending_filter_and_review_next_workflow(self):
+        second_path = os.path.join(self.image_dir, 'b.png')
+        image = QImage(100, 80, QImage.Format_RGB32)
+        image.fill(0)
+        self.assertTrue(image.save(second_path))
+        self.win.import_dir_images(self.image_dir)
+        # Disk classes are authoritative even if the in-memory history is
+        # stale because the first image had no label to load.
+        self.win.label_hist[:] = ['stale-memory-class']
+        self.panel.prompt_edit.setText('person')
+
+        with mock.patch('labelImg.QMessageBox.question',
+                        return_value=QMessageBox.Yes), \
+                mock.patch('libs.auto_annotate.detect_objects',
+                           return_value=[DETECTIONS[0]]), \
+                mock.patch('libs.auto_annotate._load_model',
+                           return_value=None):
+            self.panel.batch_button.click()
+            thread = self.win.auto_annotate_thread
+            self.assertIsNotNone(thread)
+            loop = QEventLoop()
+            thread.finished.connect(loop.quit)
+            QTimer.singleShot(3000, loop.quit)
+            loop.exec_()
+
+        first_label = os.path.join(self.label_dir, 'a.txt')
+        second_label = os.path.join(self.label_dir, 'b.txt')
+        self.assertTrue(is_pending(first_label))
+        self.assertTrue(is_pending(second_label))
+        with open(os.path.join(self.label_dir, 'classes.txt')) as stream:
+            self.assertEqual(stream.read(), 'target\nperson\n')
+        self.assertEqual(
+            [self.win.file_list_widget.item(row).checkState()
+             for row in range(2)],
+            [Qt.PartiallyChecked, Qt.PartiallyChecked])
+
+        pending_index = self.win.file_filter_combo.findData('ai_pending')
+        self.win.file_filter_combo.setCurrentIndex(pending_index)
+        self.assertEqual(self.win.file_count_label.text(), 'AI Pending 1/2')
+        self.assertTrue(self.panel.review_next_button.isEnabled())
+        self.panel.review_next_button.click()
+        self.assertFalse(is_pending(first_label))
+        self.assertTrue(os.path.isfile(first_label))
+        self.assertEqual(self.win.file_path, second_path)
+        self.assertEqual(self.win.file_count_label.text(), 'AI Pending 1/1')
+        self.panel.review_button.click()
+        self.assertFalse(is_pending(second_label))
+        self.assertTrue(os.path.isfile(second_label))
+        self.assertEqual(self.win.file_count_label.text(), 'AI Pending 0/0')
 
     def test_switching_image_drops_pending_proposals(self):
         second_path = os.path.join(self.image_dir, 'b.png')

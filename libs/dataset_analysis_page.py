@@ -54,6 +54,7 @@ class DatasetAnalysisPage(QWidget):
     SUMMARY_METRICS = (
         ('Images', 'images'),
         ('Labels present', 'annotated_images'),
+        ('AI pending review', 'ai_pending_images'),
         ('Images with objects', 'object_images'),
         ('Confirmed negatives', 'negative_images'),
         ('Unannotated images', 'unannotated_images'),
@@ -132,8 +133,9 @@ class DatasetAnalysisPage(QWidget):
         root_layout.addWidget(self.tabs, 1)
 
         note = QLabel(
-            'Scope: YOLO detection labels only. Empty label files are counted '
-            'as confirmed negatives; missing label files are unannotated. '
+            'Scope: YOLO detection labels only. Reviewed empty label files are '
+            'confirmed negatives; *.labelimgx-pending files are AI pending; '
+            'images with neither are unannotated. '
             'Coordinates and area are derived from the current image set.')
         note.setWordWrap(True)
         note.setStyleSheet(

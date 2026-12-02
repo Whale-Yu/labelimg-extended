@@ -1,0 +1,112 @@
+# -*- coding: utf-8 -*-
+"""Persistent review state for batch-generated YOLO annotations.
+
+YOLO label files have no standard field that can distinguish an AI proposal
+from a human-reviewed annotation.  Keep that workflow-only information in a
+small sidecar file next to ``classes.txt`` instead of changing the YOLO format.
+"""
+
+import json
+import os
+import tempfile
+from datetime import datetime
+
+
+STATE_FILENAME = '.labelimgx-review.json'
+STATE_VERSION = 1
+PENDING_SUFFIX = '.labelimgx-pending'
+
+
+def _state_path(label_dir):
+    return os.path.join(os.path.abspath(label_dir), STATE_FILENAME)
+
+
+def _annotation_key(annotation_path):
+    return os.path.basename(os.path.abspath(annotation_path))
+
+
+def pending_annotation_path(annotation_path):
+    return os.path.abspath(annotation_path) + PENDING_SUFFIX
+
+
+def load_review_state(label_dir):
+    empty = {'version': STATE_VERSION, 'pending': {}}
+    if not label_dir:
+        return empty
+    path = _state_path(label_dir)
+    if not os.path.isfile(path):
+        return empty
+    try:
+        with open(path, 'r', encoding='utf-8') as stream:
+            data = json.load(stream)
+    except (OSError, ValueError, TypeError):
+        # A corrupt workflow sidecar must never make the label files unusable.
+        return empty
+    pending = data.get('pending', {}) if isinstance(data, dict) else {}
+    if not isinstance(pending, dict):
+        pending = {}
+    return {'version': STATE_VERSION, 'pending': pending}
+
+
+def save_review_state(label_dir, state):
+    if not os.path.isdir(label_dir):
+        os.makedirs(label_dir)
+    path = _state_path(label_dir)
+    payload = {
+        'version': STATE_VERSION,
+        'pending': dict(state.get('pending', {})),
+    }
+    file_descriptor, temporary_path = tempfile.mkstemp(
+        prefix='.labelimgx-review-', suffix='.tmp', dir=label_dir)
+    try:
+        with os.fdopen(file_descriptor, 'w', encoding='utf-8') as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2,
+                      sort_keys=True)
+            stream.write('\n')
+        os.replace(temporary_path, path)
+    except Exception:
+        try:
+            os.remove(temporary_path)
+        except OSError:
+            pass
+        raise
+
+
+def is_pending(annotation_path):
+    # The pending extension is the source of truth. The JSON sidecar enriches
+    # the workflow with provenance, but corruption there must not hide labels.
+    return bool(annotation_path and os.path.isfile(
+        pending_annotation_path(annotation_path)))
+
+
+def mark_pending(annotation_path, details=None):
+    label_dir = os.path.dirname(os.path.abspath(annotation_path))
+    state = load_review_state(label_dir)
+    record = dict(details or {})
+    record['updated_at'] = datetime.now().astimezone().isoformat(
+        timespec='seconds')
+    state['pending'][_annotation_key(annotation_path)] = record
+    save_review_state(label_dir, state)
+
+
+def mark_reviewed(annotation_path):
+    if not annotation_path:
+        return False
+    label_dir = os.path.dirname(os.path.abspath(annotation_path))
+    state = load_review_state(label_dir)
+    key = _annotation_key(annotation_path)
+    pending_path = pending_annotation_path(annotation_path)
+    if not os.path.isfile(pending_path):
+        return False
+    # Promote the label first. If the process exits before the sidecar update,
+    # the absence of the pending file still makes the annotation reviewed.
+    os.replace(pending_path, annotation_path)
+    if key in state['pending']:
+        del state['pending'][key]
+        try:
+            save_review_state(label_dir, state)
+        except OSError:
+            # Promotion already succeeded and the stale record is harmless;
+            # is_pending() deliberately follows the actual pending file.
+            pass
+    return True

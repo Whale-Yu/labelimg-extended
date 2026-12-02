@@ -1,6 +1,13 @@
 History
 =======
 
+1.8.6.post15
+------------
+
+* Added batch zero-shot annotation with persistent AI-pending review state.
+* Added an AI Pending file-list filter and explicit review/next controls.
+* Added an optional approve, save, and next action for single-image detection.
+
 1.8.6 (2021-10-10)
 ------------------
 

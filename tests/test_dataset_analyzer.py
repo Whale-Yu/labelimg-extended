@@ -5,6 +5,7 @@ from unittest import TestCase
 from PyQt5.QtGui import QImage
 
 from libs.dataset_analyzer import AnalysisCancelled, analyze_yolo_dataset
+from libs.annotation_review import mark_pending, pending_annotation_path
 
 
 class TestDatasetAnalyzer(TestCase):
@@ -66,6 +67,25 @@ class TestDatasetAnalyzer(TestCase):
         with self.assertRaises(AnalysisCancelled):
             analyze_yolo_dataset(
                 ['unused.png'], None, [], is_cancelled=lambda: True)
+
+    def test_ai_pending_is_not_counted_as_reviewed_or_unannotated(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            image_path = os.path.join(root_dir, 'pending.png')
+            image = QImage(20, 20, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+            label_path = os.path.join(root_dir, 'pending.txt')
+            with open(pending_annotation_path(label_path), 'w') as stream:
+                stream.write('0 0.5 0.5 0.5 0.5\n')
+            mark_pending(label_path, {'boxes': 1})
+
+            result = analyze_yolo_dataset(
+                [image_path], root_dir, ['target'])
+            summary = result['summary']
+            self.assertEqual(summary['ai_pending_images'], 1)
+            self.assertEqual(summary['annotated_images'], 0)
+            self.assertEqual(summary['unannotated_images'], 0)
+            self.assertEqual(summary['boxes'], 0)
 
     def test_labels_beside_images_follow_nested_directories(self):
         with tempfile.TemporaryDirectory() as root_dir:

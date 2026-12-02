@@ -22,8 +22,8 @@ Current extensions
   visible warning is shown instead of crashing.
 * Show read-only annotation check marks in the file list, together with an
   active ``position/filtered-total`` summary. Filter the list by all,
-  annotated, or unannotated images; changing the filter opens its first image
-  and previous/next navigation follows the active filter.
+  annotated, ``AI Pending``, or unannotated images; changing the filter opens
+  its first image and previous/next navigation follows the active filter.
 * Manage YOLO classes in a separate right-hand ``Classes Manage`` dock above
   ``Box Labels``. Each class row has a ``...`` menu for transferring its boxes
   or deleting the class after its box count reaches zero. Every operation
@@ -38,8 +38,11 @@ Current extensions
   geometry, image sizes, and data-quality issues.
 * Detect objects on the current image with a zero-shot model (Grounding DINO)
   from ``Analysis > Auto Annotate`` (``Ctrl+Shift+Z``). Detections are drawn as
-  dashed amber proposals that you approve manually before they become
-  annotations, so nothing reaches the label files without review.
+  dashed amber proposals that you approve manually before they become saved
+  annotations in the single-image workflow.
+* Batch-detect every unannotated image and persist the results as ``AI
+  Pending``. A separate review sidecar keeps provisional labels out of the
+  reviewed count until a human explicitly confirms each image.
 
 Dataset analysis
 ----------------
@@ -79,6 +82,21 @@ current image, exactly as if you had drawn them, and are saved with the
 normal save flow. ``Discard All`` throws the proposals away; switching to
 another image also drops them.
 
+For a faster single-image workflow, ``Approve + Save + Next`` approves all
+checked proposals, saves the image, and advances only when no unchecked
+proposal remains. Plain ``Approve Checked`` intentionally stays on the
+current image so boxes can still be adjusted.
+
+``Batch Unannotated`` runs the same detector over every image that has no
+label file. It never overwrites an existing annotation. Each provisional
+result is stored as ``<image>.txt.labelimgx-pending`` plus an entry in
+``.labelimgx-review.json`` beside ``classes.txt``. YOLO training scanners do
+not see the pending extension. This includes empty AI results: an empty result
+is *not* treated as a confirmed negative until a human reviews it. Use the
+``AI Pending`` file-list filter, inspect/edit each image, then choose
+``Confirm Image Reviewed`` or ``Confirm + Next``. Confirmation atomically
+promotes the pending file to the normal YOLO ``.txt`` path.
+
 The optional dependencies are not installed with the base app. From any
 working directory, install the tested detector dependency set with::
 
@@ -102,6 +120,10 @@ because removing a row shifts later YOLO IDs, all affected label files are
 renumbered automatically. Choosing an action from a row's ``...`` menu prepares
 it; an inline confirmation button performs the write. Results and errors are
 also shown in the same dock.
+
+AI-pending files also participate in class box counts, transfer, backup, and
+renumbering so class management cannot invalidate proposals that still await
+review.
 
 ``Classes Manage`` and ``File List`` use distinct colored title bars so their
 dataset-level roles remain visually separate from ``Box Labels``.
@@ -131,7 +153,7 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post14``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post15``
 instead of ``main`` once the tag has been published.
 
 The project is based on the archived `HumanSignal/labelImg
