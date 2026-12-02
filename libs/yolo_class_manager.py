@@ -46,11 +46,18 @@ class YoloClassManager(object):
                         class_id + 1))
 
         self.counts = [0] * len(self.classes)
+        directory_names = os.listdir(self.label_dir)
+        pending_final_names = {
+            name[:-len(PENDING_SUFFIX)].lower()
+            for name in directory_names
+            if name.lower().endswith('.txt' + PENDING_SUFFIX)
+        }
         self.label_files = sorted(
             os.path.join(self.label_dir, name)
-            for name in os.listdir(self.label_dir)
-            if (name.lower().endswith('.txt') or
-                name.lower().endswith('.txt' + PENDING_SUFFIX))
+            for name in directory_names
+            if ((name.lower().endswith('.txt' + PENDING_SUFFIX)) or
+                (name.lower().endswith('.txt') and
+                 name.lower() not in pending_final_names))
             and name.lower() != 'classes.txt')
         self._file_class_ids = {}
 

@@ -27,6 +27,11 @@ class TestYoloClassManager(TestCase):
             pending_path = pending_annotation_path(
                 os.path.join(label_dir, 'pending.txt'))
             self.write(classes_path, 'A\nB\n')
+            # The last reviewed version is retained while a newer pending
+            # version exists; class management must inspect only the pending
+            # version to avoid double counting.
+            self.write(os.path.join(label_dir, 'pending.txt'),
+                       '1 0.5 0.5 0.2 0.2\n')
             self.write(pending_path, '0 0.5 0.5 0.2 0.2\n')
 
             manager = YoloClassManager(label_dir)

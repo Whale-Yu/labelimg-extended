@@ -37,9 +37,9 @@ Current extensions
   from confirmed-negative empty labels and summarizes class balance, box
   geometry, image sizes, and data-quality issues.
 * Detect objects on the current image with a zero-shot model (Grounding DINO)
-  from ``Analysis > Auto Annotate`` (``Ctrl+Shift+Z``). Detections are drawn as
-  dashed amber proposals that you approve manually before they become saved
-  annotations in the single-image workflow.
+  from ``Analysis > Auto Annotate`` (``Ctrl+Shift+Z``). Detections immediately
+  become editable dashed boxes: move, resize, delete or supplement them, then
+  approve the corrected image as a whole.
 * Batch-detect every unannotated image and persist the results as ``AI
   Pending``. A separate review sidecar keeps provisional labels out of the
   reviewed count until a human explicitly confirms each image.
@@ -73,19 +73,23 @@ the current image. The feature ports the zero-shot pre-annotation of
 Grounding DINO model, but loads it through HuggingFace ``transformers`` so it
 installs with plain pip and also works on CPU.
 
-Because zero-shot detection can produce false positives and misses, every
-result is only a *proposal*: it is drawn as a dashed amber box, listed in the
-dock with its confidence, and is never saved. Review the list (clicking a row
-highlights its box), untick the rows you do not want, then press
-``Approve Checked`` — the ticked boxes become regular annotations of the
-current image, exactly as if you had drawn them, and are saved with the
-normal save flow. ``Discard All`` throws the proposals away; switching to
-another image also drops them.
+Because zero-shot detection can produce false positives and misses, detected
+boxes immediately enter the normal canvas editor in ``AI Pending`` state.
+Their outlines are dashed until review. Drag or resize inaccurate boxes,
+delete false positives, and draw missing boxes with the standard annotation
+tools. These edits are persisted in the pending file, so switching images or
+restarting the app does not discard the work.
 
-For a faster single-image workflow, ``Approve + Save + Next`` approves all
-checked proposals, saves the image, and advances only when no unchecked
-proposal remains. Plain ``Approve Checked`` intentionally stays on the
-current image so boxes can still be adjusted.
+``Approve Image`` saves the corrected image and promotes it to a reviewed
+YOLO label; ``Approve + Next`` also opens the next image in the active filter.
+Review is intentionally image-level rather than a second per-box checkbox
+workflow. All boxes on an AI-pending image—including manually added boxes—are
+dashed until the image is approved, then become solid.
+
+When AI is rerun on an already reviewed image, its last reviewed ``.txt`` is
+kept as the training-ready version while the new edit is pending. Approval
+atomically replaces it; an interruption during re-review therefore does not
+destroy the previous reviewed annotation.
 
 ``Batch Unannotated`` runs the same detector over every image that has no
 label file. It never overwrites an existing annotation. Each provisional
@@ -94,7 +98,7 @@ result is stored as ``<image>.txt.labelimgx-pending`` plus an entry in
 not see the pending extension. This includes empty AI results: an empty result
 is *not* treated as a confirmed negative until a human reviews it. Use the
 ``AI Pending`` file-list filter, inspect/edit each image, then choose
-``Confirm Image Reviewed`` or ``Confirm + Next``. Confirmation atomically
+``Approve Image`` or ``Approve + Next``. Approval atomically
 promotes the pending file to the normal YOLO ``.txt`` path.
 
 The optional dependencies are not installed with the base app. From any
@@ -122,7 +126,7 @@ it; an inline confirmation button performs the write. Results and errors are
 also shown in the same dock.
 
 AI-pending files also participate in class box counts, transfer, backup, and
-renumbering so class management cannot invalidate proposals that still await
+renumbering so class management cannot invalidate boxes that still await
 review.
 
 ``Classes Manage`` and ``File List`` use distinct colored title bars so their
@@ -153,7 +157,7 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post15``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post16``
 instead of ``main`` once the tag has been published.
 
 The project is based on the archived `HumanSignal/labelImg

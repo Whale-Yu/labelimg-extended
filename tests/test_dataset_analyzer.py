@@ -75,6 +75,8 @@ class TestDatasetAnalyzer(TestCase):
             image.fill(0)
             self.assertTrue(image.save(image_path))
             label_path = os.path.join(root_dir, 'pending.txt')
+            with open(label_path, 'w') as stream:
+                stream.write('0 0.5 0.5 0.2 0.2\n')
             with open(pending_annotation_path(label_path), 'w') as stream:
                 stream.write('0 0.5 0.5 0.5 0.5\n')
             mark_pending(label_path, {'boxes': 1})

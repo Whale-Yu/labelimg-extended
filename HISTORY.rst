@@ -1,6 +1,13 @@
 History
 =======
 
+1.8.6.post16
+------------
+
+* Replaced per-box proposal approval with directly editable AI-pending boxes.
+* Added dashed pending-box styling that persists across reloads.
+* Approving the image now saves all human corrections and makes boxes solid.
+
 1.8.6.post15
 ------------
 

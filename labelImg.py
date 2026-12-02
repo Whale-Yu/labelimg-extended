@@ -57,7 +57,8 @@ from libs.auto_annotate import (
     AutoAnnotateWorker, BatchAutoAnnotateWorker, build_proposal_records)
 from libs.auto_annotate_panel import AutoAnnotatePanel
 from libs.annotation_review import (
-    PENDING_SUFFIX, is_pending, mark_reviewed, pending_annotation_path)
+    PENDING_SUFFIX, is_pending, mark_pending, mark_reviewed,
+    pending_annotation_path)
 from libs.zero_shot_detector import (
     DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD, parse_classes)
 
@@ -234,18 +235,10 @@ class MainWindow(QMainWindow, WindowMixin):
             self.run_batch_auto_annotate)
         self.auto_annotate_panel.cancel_requested.connect(
             self.cancel_auto_annotate)
-        self.auto_annotate_panel.approve_requested.connect(
-            self.approve_auto_annotations)
-        self.auto_annotate_panel.approve_next_requested.connect(
-            self.approve_auto_annotations_and_next)
-        self.auto_annotate_panel.discard_requested.connect(
-            self.discard_auto_annotations)
         self.auto_annotate_panel.review_requested.connect(
             self.confirm_ai_review)
         self.auto_annotate_panel.review_next_requested.connect(
             partial(self.confirm_ai_review, advance=True))
-        self.auto_annotate_panel.proposal_selected.connect(
-            self.highlight_auto_proposal)
         self.auto_annotate_panel.box_threshold_spin.setValue(
             settings.get(SETTING_AUTO_ANNOTATE_BOX_THRESHOLD,
                          DEFAULT_BOX_THRESHOLD))
@@ -432,8 +425,8 @@ class MainWindow(QMainWindow, WindowMixin):
         auto_annotate = action(
             u'Auto Annotate (Zero-Shot)', self.show_auto_annotate_panel,
             'Ctrl+Shift+Z', 'new',
-            u'Detect objects with the zero-shot model; review and '
-            u'approve the proposals manually')
+            u'Detect editable boxes with the zero-shot model, correct them '
+            u'on the canvas, then approve the image')
 
         zoom = QWidgetAction(self)
         zoom.setDefaultWidget(self.zoom_widget)
@@ -906,6 +899,11 @@ class MainWindow(QMainWindow, WindowMixin):
             self.auto_annotate_panel.set_status(
                 u'Open an image first / 请先打开图片', 'warning')
             return
+        if self.label_file_format != LabelFileFormat.YOLO:
+            self.auto_annotate_panel.set_status(
+                u'Editable AI review currently supports YOLO only / '
+                u'可编辑 AI 审核目前仅支持 YOLO', 'warning')
+            return
         if (self.auto_annotate_thread is not None and
                 self.auto_annotate_thread.isRunning()):
             return
@@ -914,16 +912,8 @@ class MainWindow(QMainWindow, WindowMixin):
                 u'Enter at least one class to detect / 请输入要检测的类名',
                 'warning')
             return
-        if self.auto_proposals:
-            answer = QMessageBox.question(
-                self, u'Auto Annotate',
-                u'Discard the {} pending proposal(s) and run detection '
-                u'again?\n丢弃当前 {} 个待审提案并重新检测吗？'.format(
-                    len(self.auto_proposals), len(self.auto_proposals)),
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if answer != QMessageBox.Yes:
-                return
-        # A new run replaces whatever proposals are still pending.
+        # Legacy overlay proposals are cleared; AI detections now become
+        # ordinary editable shapes immediately.
         self.clear_auto_annotations()
         self._auto_annotate_target_path = self.file_path
         self.auto_annotate_panel.set_running(True)
@@ -1160,20 +1150,32 @@ class MainWindow(QMainWindow, WindowMixin):
                 u'Image changed; detection results discarded / '
                 u'已切换图片，检测结果丢弃')
             return
-        if not detections:
+        records = build_proposal_records(detections)
+        for record in records:
+            self._add_editable_auto_shape(record)
+        self.set_dirty()
+        if not self.save_current_as_ai_pending({
+                'source': 'single-auto-annotate',
+                'boxes': len(self.canvas.shapes),
+                'detected_boxes': len(records),
+        }):
             self.auto_annotate_panel.set_status(
-                u'No objects detected / 未检测到目标', 'warning')
+                u'Could not save editable AI annotations / '
+                u'无法保存 AI 待审核标注', 'error')
             return
-        self.auto_proposals = build_proposal_records(detections)
-        self.canvas.set_proposals(
-            [record['shape'] for record in self.auto_proposals])
-        self.auto_annotate_panel.set_proposals(self.auto_proposals)
-        self.auto_annotate_panel.set_status(
-            u'{} proposal(s) — review, then Approve Checked / '
-            u'待审批提案，请核对后采纳'.format(len(self.auto_proposals)),
-            'warning')
-        self.status(u'Auto annotate: {} proposal(s) pending approval'.format(
-            len(self.auto_proposals)))
+        if records:
+            message = (
+                u'{} editable AI box(es) added — adjust, delete or add boxes, '
+                u'then approve the image / 已添加 {} 个可编辑 AI 框，请修正后'
+                u'审核整图'.format(len(records), len(records)))
+            state = 'warning'
+        else:
+            message = (
+                u'No objects detected — add missed boxes or approve as no '
+                u'object / 未检测到目标，请补标或确认无目标')
+            state = 'warning'
+        self.auto_annotate_panel.set_status(message, state)
+        self.status(u'Auto annotate: editable image pending review')
 
     def _auto_annotate_failed(self, message):
         self.auto_annotate_panel.set_status(message, 'error')
@@ -1182,74 +1184,48 @@ class MainWindow(QMainWindow, WindowMixin):
         self.auto_annotate_panel.set_status(
             u'Detection cancelled / 已取消检测')
 
-    def highlight_auto_proposal(self, row):
-        shape = None
-        if 0 <= row < len(self.auto_proposals):
-            shape = self.auto_proposals[row]['shape']
-        self.canvas.set_highlighted_proposal(shape)
-
-    def approve_auto_annotations(self, rows):
-        if not self.auto_proposals:
-            return
-        rows = sorted({
-            row for row in rows
-            if 0 <= row < len(self.auto_proposals)
-        }, reverse=True)
-        if not rows:
-            self.auto_annotate_panel.set_status(
-                u'Nothing checked — tick the rows to keep / '
-                u'请勾选需要保留的行', 'warning')
-            return
-        for row in rows:
-            record = self.auto_proposals.pop(row)
-            self._promote_proposal(record)
-        self.canvas.set_proposals(
-            [record['shape'] for record in self.auto_proposals])
-        # Every remaining proposal was explicitly left unchecked. Keep that
-        # review decision instead of silently checking the rows again.
-        self.auto_annotate_panel.set_proposals(
-            self.auto_proposals, checked_rows=())
-        self.auto_annotate_panel.set_status(
-            u'Approved {} box(es) / 已采纳 {} 个框（记得保存）'.format(
-                len(rows), len(rows)), 'success')
-        self.status(u'Auto annotate: approved {} box(es)'.format(len(rows)))
-
-    def approve_auto_annotations_and_next(self, rows):
-        self.approve_auto_annotations(rows)
-        if self.auto_proposals:
-            self.auto_annotate_panel.set_status(
-                u'Unchecked proposals remain; review or discard them before '
-                u'moving on / 仍有未采纳提案，请先处理', 'warning')
-            return
-        if self.dirty:
-            self.save_file()
-        if not self.dirty:
-            self.open_next_after_completion()
-
-    def _promote_proposal(self, record):
-        """Turn an approved proposal into a real, saveable shape."""
+    def _add_editable_auto_shape(self, record):
+        """Put one AI detection into the normal editable canvas model."""
         shape = record['shape']
         label = record['label']
         shape.label = label
         color = generate_color_by_text(label)
         shape.line_color = color
         shape.fill_color = color
-        shape.dashed = False
+        shape.dashed = True
         self.canvas.add_shape(shape)
-        if self.is_negative_image:
-            self.clear_no_object_marker(remove_file=True)
+        self.is_negative_image = False
         self.add_label(shape)
         if label not in self.label_hist:
             self.label_hist.append(label)
-        self.set_dirty()
 
-    def discard_auto_annotations(self):
-        self.clear_auto_annotations()
-        self.auto_annotate_panel.set_status(
-            u'All proposals discarded / 已丢弃全部提案')
+    def save_current_as_ai_pending(self, details=None):
+        """Persist the editable canvas outside the training-ready .txt path."""
+        annotation_path = self.yolo_annotation_path()
+        if not annotation_path:
+            return False
+        pending_path = pending_annotation_path(annotation_path)
+        if not self.save_labels(pending_path):
+            return False
+        try:
+            mark_pending(annotation_path, details)
+        except OSError as error:
+            self.auto_annotate_panel.set_status(
+                u'Could not enter AI review state: {}'.format(error), 'error')
+            return False
+        for shape in self.canvas.shapes:
+            shape.dashed = True
+        self.is_negative_image = self.no_shapes()
+        self.canvas.set_no_object_status(False)
+        self.refresh_file_item_annotation(self.file_path)
+        self.refresh_yolo_class_panel()
+        self.update_annotation_status()
+        self.set_clean()
+        self.canvas.update()
+        return True
 
     def clear_auto_annotations(self):
-        """Drop every pending proposal (records, canvas overlay, panel)."""
+        """Clear overlays left by pre-post16 proposal-based sessions."""
         self.auto_proposals = []
         self.canvas.clear_proposals()
         self.auto_annotate_panel.clear()
@@ -1271,11 +1247,11 @@ class MainWindow(QMainWindow, WindowMixin):
         annotation_path = self.annotation_path_for_image(image_path)
         if not annotation_path:
             return FILE_STATE_UNANNOTATED
-        if os.path.isfile(annotation_path):
-            return FILE_STATE_ANNOTATED
         if (self.label_file_format == LabelFileFormat.YOLO and
                 is_pending(annotation_path)):
             return FILE_STATE_AI_PENDING
+        if os.path.isfile(annotation_path):
+            return FILE_STATE_ANNOTATED
         return FILE_STATE_UNANNOTATED
 
     def set_file_item_annotation(
@@ -1480,6 +1456,9 @@ class MainWindow(QMainWindow, WindowMixin):
                 u'Pending label is missing; review state was not changed / '
                 u'待审核标签不存在，未更改审核状态', 'error')
             return False
+        for shape in self.canvas.shapes:
+            shape.dashed = False
+        self.canvas.update()
         self.refresh_file_item_annotation(self.file_path)
         self.update_annotation_status()
         self.auto_annotate_panel.set_status(
@@ -1572,7 +1551,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.label_coordinates.clear()
         self.combo_box.cb.clear()
         self.is_negative_image = False
-        # Pending auto-annotate proposals belong to the previous image.
+        # Clear any overlay state left by older proposal-based sessions.
         if hasattr(self, 'auto_annotate_panel'):
             self.clear_auto_annotations()
         self._auto_annotate_target_path = None
@@ -1947,6 +1926,9 @@ class MainWindow(QMainWindow, WindowMixin):
             self.prev_label_text = text
             generate_color = generate_color_by_text(text)
             shape = self.canvas.set_last_label(text, generate_color, generate_color)
+            annotation_path = self.yolo_annotation_path()
+            if annotation_path and is_pending(annotation_path):
+                shape.dashed = True
             if self.is_negative_image:
                 self.clear_no_object_marker(remove_file=True)
             self.add_label(shape)
@@ -2158,11 +2140,11 @@ class MainWindow(QMainWindow, WindowMixin):
             """
             if os.path.isfile(xml_path):
                 self.load_pascal_xml_by_filename(xml_path)
-            elif os.path.isfile(txt_path):
-                self.load_yolo_txt_by_filename(txt_path)
             elif is_pending(txt_path):
                 self.load_yolo_txt_by_filename(
                     pending_annotation_path(txt_path))
+            elif os.path.isfile(txt_path):
+                self.load_yolo_txt_by_filename(txt_path)
             elif os.path.isfile(json_path):
                 self.load_create_ml_json_by_filename(json_path, file_path)
 
@@ -2171,11 +2153,11 @@ class MainWindow(QMainWindow, WindowMixin):
             txt_path = os.path.splitext(file_path)[0] + TXT_EXT
             if os.path.isfile(xml_path):
                 self.load_pascal_xml_by_filename(xml_path)
-            elif os.path.isfile(txt_path):
-                self.load_yolo_txt_by_filename(txt_path)
             elif is_pending(txt_path):
                 self.load_yolo_txt_by_filename(
                     pending_annotation_path(txt_path))
+            elif os.path.isfile(txt_path):
+                self.load_yolo_txt_by_filename(txt_path)
 
     def resizeEvent(self, event):
         if self.canvas and not self.image.isNull()\
@@ -2623,6 +2605,10 @@ class MainWindow(QMainWindow, WindowMixin):
         self.yolo_warning_count = len(warnings)
         self.is_negative_image = len(shapes) == 0 and os.path.getsize(txt_path) == 0
         self.load_labels(shapes)
+        if txt_path.endswith(PENDING_SUFFIX):
+            for shape in self.canvas.shapes:
+                shape.dashed = True
+            self.canvas.update()
         self.canvas.verified = t_yolo_parse_reader.verified
         self.update_annotation_status()
         if warnings:

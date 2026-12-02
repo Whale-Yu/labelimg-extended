@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Background worker and proposal builders for auto-annotation.
+"""Background workers and editable-shape builders for auto-annotation.
 
 Runs the zero-shot detector on the current image inside a QThread
 (following the DatasetAnalysisWorker pattern in
-libs/dataset_analysis_page.py) and converts detections into proposal
-``Shape`` objects for the manual approval workflow.
+libs/dataset_analysis_page.py) and converts detections into editable ``Shape``
+objects for the image-level review workflow.
 
-Proposals are plain ``Shape`` objects held OUTSIDE ``canvas.shapes``:
-they are painted by the canvas as dashed amber boxes and are never
-saved to disk until the user explicitly approves them.
+Single-image detections are converted to dashed ``Shape`` objects and inserted
+into the normal canvas model by the main window, so users can move, resize,
+delete and supplement them before approving the image as a whole.
 """
 
 import os
@@ -27,9 +27,10 @@ from libs.zero_shot_detector import (
     _load_model, detect_objects)
 from libs.annotation_review import mark_pending, pending_annotation_path
 
-# Amber outline so proposals are clearly distinct from approved boxes.
+# Initial proposal colors; the main window applies the class color when the
+# detection enters the editable canvas.
 PROPOSAL_LINE_COLOR = QColor(255, 152, 0, 220)
-# Translucent amber fill for the proposal highlighted from the panel.
+# Translucent initial fill used before the main window applies class colors.
 PROPOSAL_FILL_COLOR = QColor(255, 152, 0, 60)
 
 
@@ -231,7 +232,7 @@ class BatchAutoAnnotateWorker(QObject):
 
 
 def build_proposal_records(detections):
-    """Convert detections into proposal records for the approval flow.
+    """Convert detections into editable shape records.
 
     Each record is ``{'shape': Shape, 'label', 'score', 'box'}``.
     The shape displays ``"<class> <score>"`` and keeps the clean class

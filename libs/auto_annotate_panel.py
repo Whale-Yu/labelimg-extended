@@ -1,25 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Dock panel for the auto-annotation approval workflow.
-
-Runs zero-shot detection for the current image and lists the detected
-boxes as proposals. Every proposal defaults to checked; the user
-approves the checked ones (they become real annotations) or discards
-them. Nothing is written to the label files until the user explicitly
-clicks "Approve Checked".
-"""
+"""Dock panel for editable zero-shot annotation and image review."""
 
 try:
-    from PyQt5.QtCore import Qt, pyqtSignal
+    from PyQt5.QtCore import pyqtSignal
     from PyQt5.QtWidgets import (
-        QAbstractItemView, QComboBox, QDoubleSpinBox, QHBoxLayout,
-        QHeaderView, QLabel, QLineEdit, QPushButton, QTableWidget,
-        QTableWidgetItem, QVBoxLayout, QWidget)
+        QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit,
+        QPushButton, QVBoxLayout, QWidget)
 except ImportError:
-    from PyQt4.QtCore import Qt, pyqtSignal
+    from PyQt4.QtCore import pyqtSignal
     from PyQt4.QtGui import (
-        QAbstractItemView, QComboBox, QDoubleSpinBox, QHBoxLayout,
-        QHeaderView, QLabel, QLineEdit, QPushButton, QTableWidget,
-        QTableWidgetItem, QVBoxLayout, QWidget)
+        QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit,
+        QPushButton, QVBoxLayout, QWidget)
 
 from libs.zero_shot_detector import (
     DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD, ZERO_SHOT_MODELS)
@@ -37,21 +28,18 @@ def _classes_from_text(text):
 
 
 class AutoAnnotatePanel(QWidget):
-    """Configure + run detection, review the proposals, approve."""
+    """Configure detection and approve the edited image as a whole."""
 
     run_requested = pyqtSignal(dict)
     batch_requested = pyqtSignal(dict)
     cancel_requested = pyqtSignal()
-    approve_requested = pyqtSignal(list)
-    approve_next_requested = pyqtSignal(list)
-    discard_requested = pyqtSignal()
     review_requested = pyqtSignal()
     review_next_requested = pyqtSignal()
-    proposal_selected = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super(AutoAnnotatePanel, self).__init__(parent)
-        self._updating = False
+        self._running = False
+        self._review_pending = False
 
         self.prompt_edit = QLineEdit()
         self.prompt_edit.setPlaceholderText(
@@ -70,7 +58,7 @@ class AutoAnnotatePanel(QWidget):
         self.box_threshold_spin.setDecimals(2)
         self.box_threshold_spin.setValue(DEFAULT_BOX_THRESHOLD)
         self.box_threshold_spin.setToolTip(
-            u'Minimum box confidence / 框置信度阈值 (lower = more proposals)')
+            u'Minimum box confidence / 框置信度阈值 (lower = more boxes)')
         self.text_threshold_spin = QDoubleSpinBox()
         self.text_threshold_spin.setRange(0.05, 0.95)
         self.text_threshold_spin.setSingleStep(0.05)
@@ -102,47 +90,22 @@ class AutoAnnotatePanel(QWidget):
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet('color: #616161;')
 
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(
-            [u'Approve / 采纳', u'Class / 类名', u'Score / 置信度',
-             u'Box (x, y, w, h) / 位置'])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.verticalHeader().setVisible(False)
-        header = self.table.horizontalHeader()
-        if hasattr(header, 'setSectionResizeMode'):
-            header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-            header.setSectionResizeMode(1, QHeaderView.Stretch)
-            header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-            header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        else:
-            header.setResizeMode(0, QHeaderView.ResizeToContents)
-            header.setResizeMode(1, QHeaderView.Stretch)
-            header.setResizeMode(2, QHeaderView.ResizeToContents)
-            header.setResizeMode(3, QHeaderView.ResizeToContents)
-        self.table.setMinimumHeight(120)
+        self.workflow_hint = QLabel(
+            u'Dashed boxes are editable AI-pending annotations. Move, resize, '
+            u'delete or add boxes, then approve the whole image. / 虚线框可直接'
+            u'调整、删除或补标，完成后审核整张图片。')
+        self.workflow_hint.setWordWrap(True)
+        self.workflow_hint.setStyleSheet(
+            u'padding: 5px; color: #7f3f00; background-color: #fff8e1;')
 
-        self.approve_button = QPushButton(u'Approve Checked / 采纳勾选')
-        self.approve_next_button = QPushButton(
-            u'Approve + Save + Next / 采纳保存并下一张')
-        self.discard_button = QPushButton(u'Discard All / 全部丢弃')
         self.review_button = QPushButton(
-            u'Confirm Image Reviewed / 确认本图已审核')
+            u'Approve Image / 审核通过')
         self.review_next_button = QPushButton(
-            u'Confirm + Next / 确认审核并下一张')
+            u'Approve + Next / 审核并下一张')
         self.review_button.setToolTip(
-            u'After checking and editing every box, mark this AI result as '
-            u'a reviewed annotation.')
-        self.approve_button.setEnabled(False)
-        self.approve_next_button.setEnabled(False)
-        self.discard_button.setEnabled(False)
+            u'Save current edits and mark the whole image as reviewed.')
         self.review_button.setEnabled(False)
         self.review_next_button.setEnabled(False)
-        action_layout = QHBoxLayout()
-        action_layout.addWidget(self.approve_button, 1)
-        action_layout.addWidget(self.approve_next_button, 1)
-        action_layout.addWidget(self.discard_button, 1)
         review_layout = QHBoxLayout()
         review_layout.addWidget(self.review_button, 1)
         review_layout.addWidget(self.review_next_button, 1)
@@ -154,21 +117,16 @@ class AutoAnnotatePanel(QWidget):
         layout.addLayout(params_layout)
         layout.addLayout(run_layout)
         layout.addWidget(self.status_label)
-        layout.addWidget(self.table, 1)
-        layout.addLayout(action_layout)
+        layout.addWidget(self.workflow_hint)
         layout.addLayout(review_layout)
+        layout.addStretch(1)
 
         self.run_button.clicked.connect(self._emit_run)
         self.batch_button.clicked.connect(self._emit_batch)
         self.cancel_button.clicked.connect(self.cancel_requested.emit)
-        self.approve_button.clicked.connect(self._emit_approve)
-        self.approve_next_button.clicked.connect(self._emit_approve_next)
-        self.discard_button.clicked.connect(self.discard_requested.emit)
         self.review_button.clicked.connect(self.review_requested.emit)
         self.review_next_button.clicked.connect(
             self.review_next_requested.emit)
-        self.table.itemSelectionChanged.connect(
-            self._on_selection_changed)
 
     def _emit_run(self):
         classes = _classes_from_text(self.prompt_edit.text())
@@ -181,19 +139,6 @@ class AutoAnnotatePanel(QWidget):
 
     def _emit_batch(self):
         self.batch_requested.emit(self.get_params())
-
-    def _emit_approve(self):
-        self.approve_requested.emit(self.checked_indices())
-
-    def _emit_approve_next(self):
-        self.approve_next_requested.emit(self.checked_indices())
-
-    def _on_selection_changed(self):
-        if self._updating:
-            return
-        row = self.table.currentRow()
-        if 0 <= row < self.table.rowCount():
-            self.proposal_selected.emit(row)
 
     def get_params(self):
         return {
@@ -208,14 +153,22 @@ class AutoAnnotatePanel(QWidget):
         self.prompt_edit.setText(u', '.join(classes))
 
     def set_running(self, running):
-        """Toggle Run/Cancel only; approval buttons follow set_proposals."""
+        """Prevent review while inference is still changing the image."""
+        self._running = bool(running)
         self.run_button.setEnabled(not running)
         self.batch_button.setEnabled(not running)
         self.cancel_button.setEnabled(running)
+        self.review_button.setEnabled(
+            self._review_pending and not self._running)
+        self.review_next_button.setEnabled(
+            self._review_pending and not self._running)
 
     def set_review_pending(self, pending):
-        self.review_button.setEnabled(bool(pending))
-        self.review_next_button.setEnabled(bool(pending))
+        self._review_pending = bool(pending)
+        self.review_button.setEnabled(
+            self._review_pending and not self._running)
+        self.review_next_button.setEnabled(
+            self._review_pending and not self._running)
 
     def set_status(self, text, state='neutral'):
         colors = {
@@ -230,62 +183,6 @@ class AutoAnnotatePanel(QWidget):
                 'bold' if state != 'neutral' else 'normal'))
         self.status_label.setText(text)
 
-    def set_proposals(self, records, checked_rows=None):
-        """Show one table row per proposal record (all checked).
-
-        ``records`` is the main window's ordered proposal list, so row
-        indices here match indices there.
-        ``checked_rows`` can preserve an explicit review state; when it is
-        omitted, new detections default to checked.
-        """
-        checked_rows = (set(range(len(records))) if checked_rows is None
-                        else set(checked_rows))
-        self._updating = True
-        try:
-            self.table.setRowCount(len(records))
-            for row, record in enumerate(records):
-                check_item = QTableWidgetItem()
-                check_item.setFlags(
-                    Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                check_item.setCheckState(
-                    Qt.Checked if row in checked_rows else Qt.Unchecked)
-                check_item.setTextAlignment(Qt.AlignCenter)
-                self.table.setItem(row, 0, check_item)
-                self.table.setItem(row, 1, QTableWidgetItem(record['label']))
-                score_item = QTableWidgetItem(
-                    u'{:.2f}'.format(record['score']))
-                score_item.setTextAlignment(Qt.AlignCenter)
-                self.table.setItem(row, 2, score_item)
-                x1, y1, x2, y2 = record['box']
-                box_item = QTableWidgetItem(
-                    u'{:.0f}, {:.0f}, {:.0f} × {:.0f}'.format(
-                        x1, y1, x2 - x1, y2 - y1))
-                box_item.setTextAlignment(Qt.AlignCenter)
-                self.table.setItem(row, 3, box_item)
-        finally:
-            self._updating = False
-        self.table.setEnabled(bool(records))
-        self.approve_button.setEnabled(bool(records))
-        self.approve_next_button.setEnabled(bool(records))
-        self.discard_button.setEnabled(bool(records))
-
-    def checked_indices(self):
-        """Row indices whose Approve checkbox is ticked."""
-        checked = []
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 0)
-            if item is not None and item.checkState() == Qt.Checked:
-                checked.append(row)
-        return checked
-
     def clear(self):
-        self._updating = True
-        try:
-            self.table.setRowCount(0)
-        finally:
-            self._updating = False
-        self.table.setEnabled(False)
-        self.approve_button.setEnabled(False)
-        self.approve_next_button.setEnabled(False)
-        self.discard_button.setEnabled(False)
-        self.proposal_selected.emit(-1)
+        """Compatibility hook; editable annotations live on the canvas."""
+        return None

@@ -45,8 +45,8 @@ class Shape(object):
         self.selected = False
         self.difficult = difficult
         self.paint_label = paint_label
-        # Proposals from auto-annotation draw dashed outlines so they
-        # stay visually distinct from approved boxes.
+        # Unreviewed AI-assisted annotations draw dashed outlines so they
+        # stay visually distinct from reviewed boxes.
         self.dashed = False
 
         self._highlight_index = None
@@ -201,6 +201,8 @@ class Shape(object):
         if self.fill_color != Shape.fill_color:
             shape.fill_color = self.fill_color
         shape.difficult = self.difficult
+        shape.dashed = self.dashed
+        shape.paint_label = self.paint_label
         return shape
 
     def __len__(self):

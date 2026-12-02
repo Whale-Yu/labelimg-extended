@@ -113,9 +113,10 @@ def analyze_yolo_dataset(image_paths, label_dir, class_names,
         stem = os.path.splitext(os.path.basename(image_path))[0]
         label_path = os.path.join(
             label_directory_for_image(image_path), stem + '.txt')
+        if is_pending(label_path):
+            ai_pending_images += 1
+            continue
         if not os.path.isfile(label_path):
-            if is_pending(label_path):
-                ai_pending_images += 1
             continue
 
         annotated_images += 1

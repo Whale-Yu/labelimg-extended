@@ -246,78 +246,88 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             QTimer.singleShot(3000, loop.quit)
             loop.exec_()
 
-    def test_approved_only_rows_become_saved_annotations(self):
+    def test_detection_becomes_editable_pending_then_image_is_approved(self):
         self._run_detection_and_wait()
 
-        # Two proposals on the canvas and in the panel, all checked.
-        self.assertEqual(len(self.win.canvas.proposals), 2)
-        self.assertEqual(self.panel.table.rowCount(), 2)
-        self.assertFalse(self.win.dirty)
-        self.assertEqual(len(self.win.canvas.shapes), 0)
-
-        # Untick the dog row, approve the rest.
-        self.panel.table.item(1, 0).setCheckState(Qt.Unchecked)
-        self.panel.approve_button.click()
-
-        self.assertEqual(len(self.win.canvas.shapes), 1)
-        self.assertEqual(self.win.canvas.shapes[0].label, 'person')
-        self.assertFalse(self.win.canvas.shapes[0].dashed)
-        # The unticked dog stays pending for further review.
-        self.assertEqual(len(self.win.canvas.proposals), 1)
-        self.assertIn('dog', self.win.canvas.proposals[0].label)
-        self.assertEqual(self.panel.table.rowCount(), 1)
-        self.assertEqual(
-            self.panel.table.item(0, 0).checkState(), Qt.Unchecked)
-        self.assertTrue(self.win.dirty)
-        self.assertTrue(any(
-            'person' in self.win.label_list.item(row).text()
-            for row in range(self.win.label_list.count())))
-        self.assertIn('person', self.win.label_hist)
-
-        # Saving writes only the approved box.
-        self.win.save_file()
         label_path = os.path.join(self.label_dir, 'a.txt')
-        with open(label_path) as stream:
+        self.assertEqual(self.win.canvas.proposals, [])
+        self.assertFalse(hasattr(self.panel, 'table'))
+        self.assertFalse(self.win.dirty)
+        self.assertEqual(len(self.win.canvas.shapes), 2)
+        self.assertEqual(self.win.canvas.shapes[0].label, 'person')
+        self.assertTrue(all(
+            shape.dashed for shape in self.win.canvas.shapes))
+        self.assertTrue(is_pending(label_path))
+        self.assertFalse(os.path.exists(label_path))
+        self.assertTrue(self.panel.review_button.isEnabled())
+
+        # AI boxes are normal canvas shapes: resize one and delete the false
+        # positive, then save the edited pending annotation.
+        shape = self.win.canvas.shapes[0]
+        shape.points[0].setX(15)
+        self.win.canvas.selected_shape = shape
+        self.win.shape_moved()
+        false_positive = self.win.canvas.shapes[1]
+        self.win.canvas.selected_shape = false_positive
+        self.win.delete_selected_shape()
+        self.assertTrue(self.win.dirty)
+        self.win.save_file()
+        with open(pending_annotation_path(label_path)) as stream:
             rows = [line for line in stream.read().splitlines() if line]
         self.assertEqual(len(rows), 1)
-        person_index = self.win.label_hist.index('person')
-        self.assertTrue(rows[0].startswith('{} '.format(person_index)))
-        with open(os.path.join(self.label_dir, 'classes.txt')) as stream:
-            classes_content = stream.read()
-        self.assertIn('target', classes_content)
-        self.assertIn('person', classes_content)
-        self.assertNotIn('dog', classes_content)
+        self.assertTrue(self.win.canvas.shapes[0].dashed)
 
-    def test_discard_all_keeps_image_untouched(self):
-        self._run_detection_and_wait()
-        self.assertTrue(self.panel.table.rowCount() == 2)
+        self.panel.review_button.click()
+        self.assertFalse(is_pending(label_path))
+        self.assertTrue(os.path.isfile(label_path))
+        self.assertFalse(self.win.canvas.shapes[0].dashed)
+        self.assertEqual(self.win.file_path, self.image_path)
 
-        self.panel.discard_button.click()
-
+    def test_empty_detection_is_editable_pending_negative_candidate(self):
+        self._run_detection_and_wait([])
+        label_path = os.path.join(self.label_dir, 'a.txt')
         self.assertEqual(self.win.canvas.proposals, [])
-        self.assertEqual(self.panel.table.rowCount(), 0)
         self.assertEqual(len(self.win.canvas.shapes), 0)
         self.assertFalse(self.win.dirty)
-        self.assertFalse(os.path.exists(
-            os.path.join(self.label_dir, 'a.txt')))
+        self.assertTrue(is_pending(label_path))
+        self.assertEqual(
+            os.path.getsize(pending_annotation_path(label_path)), 0)
+        self.assertIn('no detections', self.win.annotation_status_label.text())
+        self.assertFalse(self.win.canvas.no_object_status)
 
-    def test_approve_save_next_keeps_plain_approve_non_navigating(self):
+        self.panel.review_button.click()
+        self.assertTrue(os.path.isfile(label_path))
+        self.assertEqual(os.path.getsize(label_path), 0)
+        self.assertTrue(self.win.canvas.no_object_status)
+
+    def test_rerunning_ai_keeps_last_reviewed_file_until_approval(self):
+        label_path = os.path.join(self.label_dir, 'a.txt')
+        original = '0 0.5 0.5 0.2 0.2\n'
+        with open(label_path, 'w') as stream:
+            stream.write(original)
+        self.assertTrue(self.win.load_file(self.image_path))
+        self.assertEqual(len(self.win.canvas.shapes), 1)
+
+        self._run_detection_and_wait([DETECTIONS[0]])
+        with open(label_path) as stream:
+            self.assertEqual(stream.read(), original)
+        self.assertTrue(is_pending(label_path))
+        self.assertEqual(len(self.win.canvas.shapes), 2)
+        self.assertTrue(all(shape.dashed for shape in self.win.canvas.shapes))
+
+        self.panel.review_button.click()
+        with open(label_path) as stream:
+            self.assertEqual(len(stream.read().splitlines()), 2)
+        self.assertFalse(is_pending(label_path))
+
+    def test_approve_next_saves_review_and_advances(self):
         second_path = os.path.join(self.image_dir, 'b.png')
         image = QImage(100, 80, QImage.Format_RGB32)
         image.fill(0)
         self.assertTrue(image.save(second_path))
         self.win.import_dir_images(self.image_dir)
-        first_path = self.win.file_path
-
         self._run_detection_and_wait([DETECTIONS[0]])
-        self.panel.approve_button.click()
-        self.assertEqual(self.win.file_path, first_path)
-        self.assertTrue(self.win.dirty)
-        self.win.set_clean()
-        self.win.load_file(first_path)
-
-        self._run_detection_and_wait([DETECTIONS[0]])
-        self.panel.approve_next_button.click()
+        self.panel.review_next_button.click()
         self.assertTrue(os.path.isfile(os.path.join(self.label_dir, 'a.txt')))
         self.assertEqual(self.win.file_path, second_path)
 
@@ -360,31 +370,38 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         pending_index = self.win.file_filter_combo.findData('ai_pending')
         self.win.file_filter_combo.setCurrentIndex(pending_index)
         self.assertEqual(self.win.file_count_label.text(), 'AI Pending 1/2')
+        self.assertTrue(all(
+            shape.dashed for shape in self.win.canvas.shapes))
         self.assertTrue(self.panel.review_next_button.isEnabled())
         self.panel.review_next_button.click()
         self.assertFalse(is_pending(first_label))
         self.assertTrue(os.path.isfile(first_label))
         self.assertEqual(self.win.file_path, second_path)
         self.assertEqual(self.win.file_count_label.text(), 'AI Pending 1/1')
+        self.assertTrue(all(
+            shape.dashed for shape in self.win.canvas.shapes))
         self.panel.review_button.click()
         self.assertFalse(is_pending(second_label))
         self.assertTrue(os.path.isfile(second_label))
+        self.assertTrue(all(
+            not shape.dashed for shape in self.win.canvas.shapes))
         self.assertEqual(self.win.file_count_label.text(), 'AI Pending 0/0')
 
-    def test_switching_image_drops_pending_proposals(self):
+    def test_switching_image_reloads_editable_pending_boxes(self):
         second_path = os.path.join(self.image_dir, 'b.png')
         image = QImage(100, 80, QImage.Format_RGB32)
         image.fill(0)
         self.assertTrue(image.save(second_path))
 
         self._run_detection_and_wait()
-        self.assertEqual(len(self.win.canvas.proposals), 2)
+        self.assertEqual(len(self.win.canvas.shapes), 2)
 
         self.assertTrue(self.win.load_file(second_path))
-
-        self.assertEqual(self.win.canvas.proposals, [])
-        self.assertEqual(self.win.auto_proposals, [])
-        self.assertEqual(self.panel.table.rowCount(), 0)
+        self.assertEqual(len(self.win.canvas.shapes), 0)
+        self.assertTrue(self.win.load_file(self.image_path))
+        self.assertEqual(len(self.win.canvas.shapes), 2)
+        self.assertTrue(all(
+            shape.dashed for shape in self.win.canvas.shapes))
 
     def test_approving_clears_no_object_marker(self):
         self.win.actions.noObject.trigger()
@@ -393,12 +410,19 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertTrue(self.win.is_negative_image)
 
         self._run_detection_and_wait()
-        self.panel.approve_button.click()
-
-        self.assertFalse(os.path.exists(negative_path))
+        # The last reviewed negative stays on disk as a rollback-safe version
+        # until the new AI-assisted edit is approved.
+        self.assertTrue(os.path.exists(negative_path))
+        self.assertEqual(os.path.getsize(negative_path), 0)
         self.assertFalse(self.win.is_negative_image)
         self.assertFalse(self.win.canvas.no_object_status)
         self.assertEqual(len(self.win.canvas.shapes), 2)
+        self.assertTrue(is_pending(negative_path))
+        self.panel.review_button.click()
+        self.assertTrue(os.path.isfile(negative_path))
+        self.assertGreater(os.path.getsize(negative_path), 0)
+        self.assertFalse(any(
+            shape.dashed for shape in self.win.canvas.shapes))
 
     def test_missing_dependencies_shows_install_hint(self):
         from libs.zero_shot_detector import ZeroShotDetectorError as _Error
@@ -419,8 +443,8 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             loop.exec_()
 
         self.assertIn('pip install', self.panel.status_label.text())
-        self.assertEqual(self.panel.table.rowCount(), 0)
         self.assertEqual(len(self.win.canvas.proposals), 0)
+        self.assertEqual(len(self.win.canvas.shapes), 0)
         self.assertFalse(self.win.dirty)
 
     def test_panel_accepts_ascii_and_chinese_semicolon_separators(self):
