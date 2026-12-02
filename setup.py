@@ -101,6 +101,16 @@ setup(
     },
     include_package_data=True,
     install_requires=REQUIRED_DEP,
+    extras_require={
+        # Zero-shot auto-annotate (Auto Annotate dock); see
+        # requirements/requirements-auto-annotate.txt for details.
+        'auto-annotate': ['torch', 'transformers==4.41.2', 'pillow'],
+    },
+    license_files=[
+        'LICENSE',
+        'THIRD_PARTY_NOTICES.rst',
+        'licenses/VisioFirm-Apache-2.0.txt',
+    ],
     license="MIT license",
     zip_safe=False,
     keywords='labelImg annotation labeling computer-vision',

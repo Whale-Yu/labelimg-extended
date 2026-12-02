@@ -64,6 +64,10 @@ class Canvas(QWidget):
         self.verified = False
         self.draw_square = False
         self.no_object_status = False
+        # Auto-annotation proposals: painted as dashed amber boxes but
+        # deliberately kept OUT of self.shapes so they are never saved.
+        self.proposals = []
+        self.highlighted_proposal = None
 
         # initialisation for panning
         self.pan_initial_pos = QPoint()
@@ -77,6 +81,29 @@ class Canvas(QWidget):
         if self.no_object_status != enabled:
             self.no_object_status = enabled
             self.update()
+
+    def set_proposals(self, shapes):
+        """Replace the auto-annotation proposals shown on the canvas."""
+        self.proposals = list(shapes)
+        self.highlighted_proposal = None
+        self.repaint()
+
+    def clear_proposals(self):
+        if self.proposals or self.highlighted_proposal is not None:
+            self.proposals = []
+            self.highlighted_proposal = None
+            self.repaint()
+
+    def set_highlighted_proposal(self, shape):
+        """Highlight one proposal (e.g. from the approval panel list)."""
+        if self.highlighted_proposal is not shape:
+            self.highlighted_proposal = shape
+            self.repaint()
+
+    def add_shape(self, shape):
+        """Append one approved shape (used by auto-annotate promotion)."""
+        self.shapes.append(shape)
+        self.repaint()
 
     def enterEvent(self, ev):
         self.override_cursor(self._cursor)
@@ -521,6 +548,12 @@ class Canvas(QWidget):
         if self.selected_shape_copy:
             self.selected_shape_copy.paint(p)
 
+        # Auto-annotation proposals (dashed boxes, drawn above the
+        # approved shapes; highlighted one gets a translucent fill).
+        for proposal in self.proposals:
+            proposal.fill = proposal is self.highlighted_proposal
+            proposal.paint(p)
+
         # Paint rect
         if self.current is not None and len(self.line) == 2:
             left_top = self.line[0]
@@ -739,6 +772,9 @@ class Canvas(QWidget):
     def load_pixmap(self, pixmap):
         self.pixmap = pixmap
         self.shapes = []
+        # Switching images discards unapproved proposals.
+        self.proposals = []
+        self.highlighted_proposal = None
         self.repaint()
 
     def load_shapes(self, shapes):

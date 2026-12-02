@@ -1,0 +1,15 @@
+# Optional dependencies for Auto Annotate (zero-shot detection).
+#
+#   pip install -r requirements/requirements-auto-annotate.txt
+#
+# Notes:
+# * The torch build selected by pip depends on your platform and configured
+#   package index. For a specific CPU/CUDA build, follow pytorch.org.
+# * The first run downloads the Grounding DINO weights (~700 MB for
+#   "tiny") from the HuggingFace hub into the local HF cache.
+#   If huggingface.co is hard to reach (e.g. mainland China), set the
+#   mirror before starting the app:
+#       HF_ENDPOINT=https://hf-mirror.com
+torch
+transformers==4.41.2
+pillow

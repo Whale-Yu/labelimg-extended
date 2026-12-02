@@ -36,6 +36,10 @@ Current extensions
   ``Analysis`` menu. The first YOLO-detection report separates missing labels
   from confirmed-negative empty labels and summarizes class balance, box
   geometry, image sizes, and data-quality issues.
+* Detect objects on the current image with a zero-shot model (Grounding DINO)
+  from ``Analysis > Auto Annotate`` (``Ctrl+Shift+Z``). Detections are drawn as
+  dashed amber proposals that you approve manually before they become
+  annotations, so nothing reaches the label files without review.
 
 Dataset analysis
 ----------------
@@ -54,6 +58,37 @@ changes, LabelImg Extended asks for it to be saved before opening the page.
 This initial implementation intentionally covers YOLO object detection only;
 it does not infer model quality or recommend train/validation splits without
 explicit split information.
+
+Auto annotate (zero-shot detection)
+-----------------------------------
+
+``Analysis > Auto Annotate`` (``Ctrl+Shift+Z``) opens the ``Auto Annotate``
+dock. Enter the classes to search for (comma separated; prefilled with the
+known label history), pick the model and thresholds, then run detection for
+the current image. The feature ports the zero-shot pre-annotation of
+`VisioFirm <https://github.com/OschAI/VisioFirm>`_ and runs the same
+Grounding DINO model, but loads it through HuggingFace ``transformers`` so it
+installs with plain pip and also works on CPU.
+
+Because zero-shot detection can produce false positives and misses, every
+result is only a *proposal*: it is drawn as a dashed amber box, listed in the
+dock with its confidence, and is never saved. Review the list (clicking a row
+highlights its box), untick the rows you do not want, then press
+``Approve Checked`` — the ticked boxes become regular annotations of the
+current image, exactly as if you had drawn them, and are saved with the
+normal save flow. ``Discard All`` throws the proposals away; switching to
+another image also drops them.
+
+The optional dependencies are not installed with the base app. From any
+working directory, install the tested detector dependency set with::
+
+    python -m pip install torch "transformers==4.41.2" pillow
+
+The first run downloads the Grounding DINO weights (~700 MB for ``tiny``)
+from the HuggingFace hub into its cache. If huggingface.co is hard to reach,
+set ``HF_ENDPOINT=https://hf-mirror.com`` before starting the app. Without
+these packages the app works normally and the panel explains what to install
+when you try to run detection.
 
 YOLO class management
 ---------------------
@@ -96,12 +131,17 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post4``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post13``
 instead of ``main`` once the tag has been published.
 
 The project is based on the archived `HumanSignal/labelImg
 <https://github.com/HumanSignal/labelImg>`_ repository and retains its MIT
 license and attribution.
+
+The zero-shot auto-annotation workflow is adapted from `VisioFirm
+<https://github.com/OschAI/VisioFirm>`_, by Safouane El Ghazouali, under the
+Apache License 2.0. See ``THIRD_PARTY_NOTICES.rst`` and
+``licenses/VisioFirm-Apache-2.0.txt`` for attribution and license terms.
 
 Original LabelImg documentation
 -------------------------------

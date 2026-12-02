@@ -2,12 +2,15 @@ include CONTRIBUTING.rst
 include HISTORY.rst
 include LICENSE
 include README.rst
+include THIRD_PARTY_NOTICES.rst
 
 include resources.qrc
 
 recursive-include data *
 recursive-include icons *
 recursive-include libs *
+recursive-include licenses *
+recursive-include requirements *
 
 recursive-exclude build-tools *
 recursive-exclude tests *

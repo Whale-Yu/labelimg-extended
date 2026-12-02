@@ -18,6 +18,12 @@ cscope*
 .vscode
 *.pkl
 
+# Third-party reference sources (development reference only, never committed)
+reference/
+
+# Test tooling caches
+.pytest_cache/
+
 # MacOS System-Generated
 .DS_Store
 .DS_Store?

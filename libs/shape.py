@@ -45,6 +45,9 @@ class Shape(object):
         self.selected = False
         self.difficult = difficult
         self.paint_label = paint_label
+        # Proposals from auto-annotation draw dashed outlines so they
+        # stay visually distinct from approved boxes.
+        self.dashed = False
 
         self._highlight_index = None
         self._highlight_mode = self.NEAR_VERTEX
@@ -88,6 +91,8 @@ class Shape(object):
         if self.points:
             color = self.select_line_color if self.selected else self.line_color
             pen = QPen(color)
+            if self.dashed:
+                pen.setStyle(Qt.DashLine)
             # Try using integer sizes for smoother drawing(?)
             pen.setWidth(max(1, int(round(2.0 / self.scale))))
             painter.setPen(pen)
@@ -128,7 +133,9 @@ class Shape(object):
                         self.label = ""
                     if min_y < min_y_label:
                         min_y += min_y_label
-                    painter.drawText(min_x, min_y, self.label)
+                    # Points can be fractional (loaded labels, proposals);
+                    # the int overloads of drawText require whole numbers.
+                    painter.drawText(int(min_x), int(min_y), self.label)
 
             if self.fill:
                 color = self.select_fill_color if self.selected else self.fill_color

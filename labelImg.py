@@ -53,6 +53,10 @@ from libs.hashableQListWidgetItem import HashableQListWidgetItem
 from libs.yolo_class_manager import YoloClassManager
 from libs.yolo_class_manager_panel import YoloClassManagerPanel
 from libs.dataset_analysis_page import DatasetAnalysisPage
+from libs.auto_annotate import AutoAnnotateWorker, build_proposal_records
+from libs.auto_annotate_panel import AutoAnnotatePanel
+from libs.zero_shot_detector import (
+    DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD)
 
 __appname__ = 'LabelImg Extended'
 
@@ -195,6 +199,50 @@ class MainWindow(QMainWindow, WindowMixin):
         class_title_layout.addStretch(1)
         self.class_dock.setTitleBarWidget(class_title_widget)
 
+        # Auto-annotate (zero-shot detection with manual approval).
+        self.auto_proposals = []
+        self.auto_annotate_thread = None
+        self.auto_annotate_worker = None
+        self.auto_annotate_panel = AutoAnnotatePanel(self)
+        self.auto_annotate_dock = QDockWidget(u'Auto Annotate', self)
+        self.auto_annotate_dock.setObjectName(u'auto_annotate')
+        self.auto_annotate_dock.setWidget(self.auto_annotate_panel)
+        auto_title_widget = QWidget()
+        auto_title_widget.setStyleSheet(
+            u'background-color: #fff3e0; border-bottom: 1px solid #ffcc80;')
+        auto_title_layout = QHBoxLayout(auto_title_widget)
+        auto_title_layout.setContentsMargins(8, 4, 8, 4)
+        self.auto_annotate_dock_title_label = QLabel(
+            u'Auto Annotate / 自动标注')
+        self.auto_annotate_dock_title_label.setStyleSheet(
+            u'font-weight: bold; color: #e65100; border: none;')
+        auto_title_layout.addWidget(self.auto_annotate_dock_title_label)
+        auto_title_layout.addStretch(1)
+        self.auto_annotate_dock.setTitleBarWidget(auto_title_widget)
+        self.auto_annotate_panel.run_requested.connect(
+            self.run_auto_annotate)
+        self.auto_annotate_panel.cancel_requested.connect(
+            self.cancel_auto_annotate)
+        self.auto_annotate_panel.approve_requested.connect(
+            self.approve_auto_annotations)
+        self.auto_annotate_panel.discard_requested.connect(
+            self.discard_auto_annotations)
+        self.auto_annotate_panel.proposal_selected.connect(
+            self.highlight_auto_proposal)
+        self.auto_annotate_panel.box_threshold_spin.setValue(
+            settings.get(SETTING_AUTO_ANNOTATE_BOX_THRESHOLD,
+                         DEFAULT_BOX_THRESHOLD))
+        self.auto_annotate_panel.text_threshold_spin.setValue(
+            settings.get(SETTING_AUTO_ANNOTATE_TEXT_THRESHOLD,
+                         DEFAULT_TEXT_THRESHOLD))
+        saved_auto_model = ustr(
+            settings.get(SETTING_AUTO_ANNOTATE_MODEL, u'tiny'))
+        saved_auto_model_index = \
+            self.auto_annotate_panel.model_combo.findData(saved_auto_model)
+        if saved_auto_model_index >= 0:
+            self.auto_annotate_panel.model_combo.setCurrentIndex(
+                saved_auto_model_index)
+
         self.file_list_widget = QListWidget()
         self.file_list_widget.itemDoubleClicked.connect(self.file_item_double_clicked)
         self.file_filter_combo = QComboBox()
@@ -268,6 +316,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.addDockWidget(Qt.RightDockWidgetArea, self.class_dock)
         self.addDockWidget(Qt.RightDockWidgetArea, self.dock)
         self.addDockWidget(Qt.RightDockWidgetArea, self.file_dock)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.auto_annotate_dock)
         self.class_dock.setFeatures(QDockWidget.DockWidgetFloatable)
         self.file_dock.setFeatures(QDockWidget.DockWidgetFloatable)
 
@@ -361,6 +410,12 @@ class MainWindow(QMainWindow, WindowMixin):
             'Ctrl+Shift+I', 'labels',
             u'Analyze the loaded YOLO detection dataset')
 
+        auto_annotate = action(
+            u'Auto Annotate (Zero-Shot)', self.show_auto_annotate_panel,
+            'Ctrl+Shift+Z', 'new',
+            u'Detect objects with the zero-shot model; review and '
+            u'approve the proposals manually')
+
         zoom = QWidgetAction(self)
         zoom.setDefaultWidget(self.zoom_widget)
         self.zoom_widget.setWhatsThis(
@@ -431,6 +486,7 @@ class MainWindow(QMainWindow, WindowMixin):
                               lineColor=color1, create=create, delete=delete, edit=edit, copy=copy,
                               noObject=no_object,
                               datasetAnalysis=dataset_analysis,
+                              autoAnnotate=auto_annotate,
                               createMode=create_mode, editMode=edit_mode, advancedMode=advanced_mode,
                               shapeLineColor=shape_line_color, shapeFillColor=shape_fill_color,
                               zoom=zoom, zoomIn=zoom_in, zoomOut=zoom_out, zoomOrg=zoom_org,
@@ -445,7 +501,7 @@ class MainWindow(QMainWindow, WindowMixin):
                               advancedContext=(create_mode, edit_mode, edit, copy,
                                                delete, shape_line_color, shape_fill_color),
                               onLoadActive=(
-                                  close, create, create_mode, edit_mode),
+                                  close, create, create_mode, edit_mode, auto_annotate),
                               onShapesPresent=(save_as, hide_all, show_all))
         self.update_annotation_status()
 
@@ -477,7 +533,7 @@ class MainWindow(QMainWindow, WindowMixin):
 
         add_actions(self.menus.file,
                     (open, open_dir, change_save_dir, open_annotation, copy_prev_bounding, self.menus.recentFiles, save, save_format, save_as, close, reset_all, delete_image, quit))
-        add_actions(self.menus.analysis, (dataset_analysis,))
+        add_actions(self.menus.analysis, (dataset_analysis, auto_annotate))
         add_actions(self.menus.help, (help_default, show_info, show_shortcut))
         add_actions(self.menus.view, (
             self.auto_saving,
@@ -499,13 +555,13 @@ class MainWindow(QMainWindow, WindowMixin):
         self.tools = self.toolbar('Tools')
         self.actions.beginner = (
             open, open_dir, change_save_dir, open_next_image, open_prev_image,
-            no_object, save, save_format, None,
+            no_object, auto_annotate, save, save_format, None,
             create, copy, delete, None,
             zoom_in, zoom, zoom_out, fit_window, fit_width)
 
         self.actions.advanced = (
             open, open_dir, change_save_dir, open_next_image, open_prev_image,
-            no_object, save, save_format, None,
+            no_object, auto_annotate, save, save_format, None,
             create_mode, edit_mode, None,
             hide_all, show_all)
 
@@ -557,9 +613,10 @@ class MainWindow(QMainWindow, WindowMixin):
         self.addDockWidget(Qt.RightDockWidgetArea, self.class_dock)
         self.splitDockWidget(self.class_dock, self.dock, Qt.Vertical)
         self.splitDockWidget(self.dock, self.file_dock, Qt.Vertical)
+        self.splitDockWidget(self.file_dock, self.auto_annotate_dock, Qt.Vertical)
         self.resizeDocks(
-            [self.class_dock, self.dock, self.file_dock],
-            [220, 360, 300], Qt.Vertical)
+            [self.class_dock, self.dock, self.file_dock, self.auto_annotate_dock],
+            [220, 360, 240, 240], Qt.Vertical)
         Shape.line_color = self.line_color = QColor(settings.get(SETTING_LINE_COLOR, DEFAULT_LINE_COLOR))
         Shape.fill_color = self.fill_color = QColor(settings.get(SETTING_FILL_COLOR, DEFAULT_FILL_COLOR))
         self.canvas.set_drawing_color(self.line_color)
@@ -748,9 +805,11 @@ class MainWindow(QMainWindow, WindowMixin):
                 self.class_dock: self.class_dock.isVisible(),
                 self.dock: self.dock.isVisible(),
                 self.file_dock: self.file_dock.isVisible(),
+                self.auto_annotate_dock: self.auto_annotate_dock.isVisible(),
             }
         self.analysis_mode = True
-        for widget in (self.tools, self.class_dock, self.dock, self.file_dock):
+        for widget in (self.tools, self.class_dock, self.dock, self.file_dock,
+                       self.auto_annotate_dock):
             widget.hide()
         self.central_stack.setCurrentWidget(self.analysis_page)
 
@@ -808,6 +867,190 @@ class MainWindow(QMainWindow, WindowMixin):
         self.status(
             u'YOLO classes updated; backup created in {}'.format(backup_dir),
             10000)
+
+    # ------------------------------------------------------------------
+    # Auto annotate (zero-shot detection with manual approval)
+    # ------------------------------------------------------------------
+
+    def show_auto_annotate_panel(self, _value=False):
+        """Open the Auto Annotate dock, prefilling known classes."""
+        self.auto_annotate_dock.show()
+        self.auto_annotate_dock.raise_()
+        if not self.auto_annotate_panel.prompt_edit.text().strip():
+            self.auto_annotate_panel.set_prompts(self.label_hist)
+        self.auto_annotate_panel.prompt_edit.setFocus()
+
+    def run_auto_annotate(self, params):
+        if self.analysis_mode:
+            return
+        if not self.file_path:
+            self.auto_annotate_panel.set_status(
+                u'Open an image first / 请先打开图片', 'warning')
+            return
+        if (self.auto_annotate_thread is not None and
+                self.auto_annotate_thread.isRunning()):
+            return
+        if not params.get('classes'):
+            self.auto_annotate_panel.set_status(
+                u'Enter at least one class to detect / 请输入要检测的类名',
+                'warning')
+            return
+        if self.auto_proposals:
+            answer = QMessageBox.question(
+                self, u'Auto Annotate',
+                u'Discard the {} pending proposal(s) and run detection '
+                u'again?\n丢弃当前 {} 个待审提案并重新检测吗？'.format(
+                    len(self.auto_proposals), len(self.auto_proposals)),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+        # A new run replaces whatever proposals are still pending.
+        self.clear_auto_annotations()
+        self._auto_annotate_target_path = self.file_path
+        self.auto_annotate_panel.set_running(True)
+        self.auto_annotate_panel.set_status(u'Starting…')
+        self.auto_annotate_thread = QThread(self)
+        self.auto_annotate_worker = AutoAnnotateWorker(
+            self.file_path, params['classes'],
+            box_threshold=params['box_threshold'],
+            text_threshold=params['text_threshold'],
+            model=params['model'])
+        self.auto_annotate_worker.moveToThread(self.auto_annotate_thread)
+        self.auto_annotate_thread.started.connect(
+            self.auto_annotate_worker.run)
+        self.auto_annotate_worker.status.connect(
+            self.auto_annotate_panel.set_status)
+        self.auto_annotate_worker.finished.connect(
+            self._auto_annotate_finished)
+        self.auto_annotate_worker.failed.connect(self._auto_annotate_failed)
+        self.auto_annotate_worker.cancelled.connect(
+            self._auto_annotate_cancelled)
+        for terminal_signal in (self.auto_annotate_worker.finished,
+                                self.auto_annotate_worker.failed,
+                                self.auto_annotate_worker.cancelled):
+            terminal_signal.connect(self.auto_annotate_thread.quit)
+        self.auto_annotate_thread.finished.connect(
+            self._auto_annotate_thread_finished)
+        self.auto_annotate_thread.start()
+
+    def cancel_auto_annotate(self):
+        if self.auto_annotate_worker is not None:
+            self.auto_annotate_worker.cancel()
+            self.auto_annotate_panel.set_status(
+                u'Cancelling… / 取消中… (inference cannot be interrupted)')
+
+    def _auto_annotate_thread_finished(self):
+        if self.auto_annotate_worker is not None:
+            self.auto_annotate_worker.deleteLater()
+        if self.auto_annotate_thread is not None:
+            self.auto_annotate_thread.deleteLater()
+        self.auto_annotate_worker = None
+        self.auto_annotate_thread = None
+        self.auto_annotate_panel.set_running(False)
+
+    def _auto_annotate_finished(self, detections):
+        detections = list(detections)
+        if self.file_path != getattr(self, '_auto_annotate_target_path', None):
+            # The user moved to another image while detection was
+            # running; the results no longer belong to this image.
+            self.auto_annotate_panel.set_status(
+                u'Image changed; detection results discarded / '
+                u'已切换图片，检测结果丢弃')
+            return
+        if not detections:
+            self.auto_annotate_panel.set_status(
+                u'No objects detected / 未检测到目标', 'warning')
+            return
+        self.auto_proposals = build_proposal_records(detections)
+        self.canvas.set_proposals(
+            [record['shape'] for record in self.auto_proposals])
+        self.auto_annotate_panel.set_proposals(self.auto_proposals)
+        self.auto_annotate_panel.set_status(
+            u'{} proposal(s) — review, then Approve Checked / '
+            u'待审批提案，请核对后采纳'.format(len(self.auto_proposals)),
+            'warning')
+        self.status(u'Auto annotate: {} proposal(s) pending approval'.format(
+            len(self.auto_proposals)))
+
+    def _auto_annotate_failed(self, message):
+        self.auto_annotate_panel.set_status(message, 'error')
+
+    def _auto_annotate_cancelled(self):
+        self.auto_annotate_panel.set_status(
+            u'Detection cancelled / 已取消检测')
+
+    def highlight_auto_proposal(self, row):
+        shape = None
+        if 0 <= row < len(self.auto_proposals):
+            shape = self.auto_proposals[row]['shape']
+        self.canvas.set_highlighted_proposal(shape)
+
+    def approve_auto_annotations(self, rows):
+        if not self.auto_proposals:
+            return
+        rows = sorted({
+            row for row in rows
+            if 0 <= row < len(self.auto_proposals)
+        }, reverse=True)
+        if not rows:
+            self.auto_annotate_panel.set_status(
+                u'Nothing checked — tick the rows to keep / '
+                u'请勾选需要保留的行', 'warning')
+            return
+        for row in rows:
+            record = self.auto_proposals.pop(row)
+            self._promote_proposal(record)
+        self.canvas.set_proposals(
+            [record['shape'] for record in self.auto_proposals])
+        # Every remaining proposal was explicitly left unchecked. Keep that
+        # review decision instead of silently checking the rows again.
+        self.auto_annotate_panel.set_proposals(
+            self.auto_proposals, checked_rows=())
+        self.auto_annotate_panel.set_status(
+            u'Approved {} box(es) / 已采纳 {} 个框（记得保存）'.format(
+                len(rows), len(rows)), 'success')
+        self.status(u'Auto annotate: approved {} box(es)'.format(len(rows)))
+
+    def _promote_proposal(self, record):
+        """Turn an approved proposal into a real, saveable shape."""
+        shape = record['shape']
+        label = record['label']
+        shape.label = label
+        color = generate_color_by_text(label)
+        shape.line_color = color
+        shape.fill_color = color
+        shape.dashed = False
+        self.canvas.add_shape(shape)
+        if self.is_negative_image:
+            self.clear_no_object_marker(remove_file=True)
+        self.add_label(shape)
+        if label not in self.label_hist:
+            self.label_hist.append(label)
+        self.set_dirty()
+
+    def discard_auto_annotations(self):
+        self.clear_auto_annotations()
+        self.auto_annotate_panel.set_status(
+            u'All proposals discarded / 已丢弃全部提案')
+
+    def clear_auto_annotations(self):
+        """Drop every pending proposal (records, canvas overlay, panel)."""
+        self.auto_proposals = []
+        self.canvas.clear_proposals()
+        self.auto_annotate_panel.clear()
+
+    def shutdown_auto_annotate(self):
+        """Request cancellation; return whether the app may close safely."""
+        if self.auto_annotate_worker is not None:
+            self.auto_annotate_worker.cancel()
+        thread = self.auto_annotate_thread
+        if thread is not None and thread.isRunning():
+            self.auto_annotate_panel.set_status(
+                u'Waiting for inference to finish before closing / '
+                u'推理完成后才能安全关闭', 'warning')
+            return False
+        return True
+
 
     def set_file_item_annotation(self, item, annotated, annotation_path=None):
         item.setData(Qt.UserRole, bool(annotated))
@@ -1017,6 +1260,10 @@ class MainWindow(QMainWindow, WindowMixin):
         self.label_coordinates.clear()
         self.combo_box.cb.clear()
         self.is_negative_image = False
+        # Pending auto-annotate proposals belong to the previous image.
+        if hasattr(self, 'auto_annotate_panel'):
+            self.clear_auto_annotations()
+        self._auto_annotate_target_path = None
         self.update_annotation_status()
 
     def current_item(self):
@@ -1641,6 +1888,16 @@ class MainWindow(QMainWindow, WindowMixin):
         return w / self.canvas.pixmap.width()
 
     def closeEvent(self, event):
+        if (hasattr(self, 'auto_annotate_panel') and
+                not self.shutdown_auto_annotate()):
+            QMessageBox.information(
+                self, u'Auto Annotate',
+                u'Inference is still running and cannot be interrupted '
+                u'safely. Cancellation was requested; close the app again '
+                u'after the current inference returns.\n\n'
+                u'推理仍在运行，已请求取消。请等待本次推理返回后再次关闭。')
+            event.ignore()
+            return
         if not self.may_continue():
             event.ignore()
             return
@@ -1675,6 +1932,12 @@ class MainWindow(QMainWindow, WindowMixin):
         settings[SETTING_PAINT_LABEL] = self.display_label_option.isChecked()
         settings[SETTING_DRAW_SQUARE] = self.draw_squares_option.isChecked()
         settings[SETTING_LABEL_FILE_FORMAT] = self.label_file_format
+        settings[SETTING_AUTO_ANNOTATE_BOX_THRESHOLD] = \
+            self.auto_annotate_panel.box_threshold_spin.value()
+        settings[SETTING_AUTO_ANNOTATE_TEXT_THRESHOLD] = \
+            self.auto_annotate_panel.text_threshold_spin.value()
+        settings[SETTING_AUTO_ANNOTATE_MODEL] = \
+            self.auto_annotate_panel.model_combo.currentData()
         settings.save()
 
     def load_recent(self, filename):
@@ -2074,7 +2337,10 @@ def get_main_app(argv=[]):
     Standard boilerplate Qt application code.
     Do everything but app.exec_() -- so that we can test the application in one thread
     """
-    app = QApplication(argv)
+    # Reuse an existing instance: creating a second QApplication while
+    # worker threads run is undefined behavior in Qt and intermittently
+    # crashes the interpreter (observed on Windows/offscreen tests).
+    app = QApplication.instance() or QApplication(argv)
     app.setApplicationName(__appname__)
     app.setWindowIcon(new_icon("app"))
     # Tzutalin 201705+: Accept extra agruments to change predefined class file

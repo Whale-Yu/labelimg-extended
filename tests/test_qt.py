@@ -26,7 +26,9 @@ class TestMainWindow(TestCase):
 
     def tearDown(self):
         self.win.close()
-        self.app.quit()
+        # Note: no app.quit() here - get_main_app() now reuses one shared
+        # QApplication, and a stray quit() leaves a stale exit flag that
+        # makes later QEventLoop.exec_() calls return immediately.
 
     def test_noop(self):
         pass
