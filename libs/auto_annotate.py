@@ -175,8 +175,7 @@ class BatchAutoAnnotateWorker(QObject):
         total = len(self.tasks)
         try:
             self.status.emit(
-                u'Loading zero-shot model for batch annotation… / '
-                u'正在加载批量标注模型…')
+                u'Loading zero-shot model for batch annotation…')
             _load_model(self.model)
             from PIL import Image
         except Exception as error:

@@ -2,6 +2,7 @@ import os
 import tempfile
 from unittest import TestCase, mock
 
+from PyQt5 import sip
 from PyQt5.QtCore import QEventLoop, QPointF, Qt, QTimer
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication, QMessageBox
@@ -246,7 +247,14 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         # Mirror what a YOLO load does to the label vocabulary so the
         # saved classes.txt is deterministic in the assertions below.
         self.win.label_hist[:] = ['target']
-        self.panel = self.win.auto_annotate_panel
+        self.auto_params = {
+            'classes': ['person', 'dog'],
+            'model': 'tiny',
+            'box_threshold': 0.35,
+            'text_threshold': 0.25,
+        }
+        self.assertTrue(
+            self.win.apply_auto_annotate_config(self.auto_params))
 
     def _close_window(self):
         self.win.set_clean()
@@ -258,8 +266,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
                         return_value=detections), \
                 mock.patch('libs.auto_annotate._load_model',
                            return_value=None):
-            self.panel.prompt_edit.setText('person, dog')
-            self.panel.run_button.click()
+            self.win.auto_run_button.click()
             thread = self.win.auto_annotate_thread
             self.assertIsNotNone(thread)
             loop = QEventLoop()
@@ -283,7 +290,12 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
 
         label_path = os.path.join(self.label_dir, 'a.txt')
         self.assertEqual(self.win.canvas.proposals, [])
-        self.assertFalse(hasattr(self.panel, 'table'))
+        self.assertFalse(hasattr(self.win, 'auto_annotate_dock'))
+        self.assertEqual(
+            [self.win.auto_run_button.text(),
+             self.win.auto_batch_button.text(),
+             self.win.auto_approve_next_button.text()],
+            ['Run Detection', 'Batch Unannotated', 'Approve + Next'])
         self.assertFalse(self.win.dirty)
         self.assertEqual(len(self.win.canvas.shapes), 2)
         self.assertEqual(self.win.canvas.shapes[0].label, 'person')
@@ -296,7 +308,10 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             for shape in self.win.canvas.shapes))
         self.assertTrue(is_pending(label_path))
         self.assertFalse(os.path.exists(label_path))
-        self.assertTrue(self.panel.review_button.isEnabled())
+        self.assertFalse(self.win.actions.save.isEnabled())
+        self.assertTrue(self.win.actions.saveAs.isEnabled())
+        self.assertFalse(self.win.auto_run_button.isEnabled())
+        self.assertTrue(self.win.auto_approve_next_button.isEnabled())
 
         # AI boxes are normal canvas shapes: resize one and delete the false
         # positive, then save the edited pending annotation.
@@ -336,7 +351,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             self.win.canvas.shapes[1].line_color,
             generate_color_by_text('target'))
 
-        self.panel.review_button.click()
+        self.win.auto_approve_next_button.click()
         self.assertFalse(is_pending(label_path))
         self.assertTrue(os.path.isfile(label_path))
         self.assertTrue(all(
@@ -373,13 +388,14 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         os.remove(os.path.join(self.label_dir, 'classes.txt'))
         with open(os.path.join(self.label_dir, 'existing.txt'), 'w') as stream:
             stream.write('4 0.5 0.5 0.2 0.2\n')
-        self.panel.prompt_edit.setText('person')
 
-        self.win.run_auto_annotate(self.panel.get_params())
+        params = dict(self.auto_params)
+        params['classes'] = ['person']
+        self.win.run_auto_annotate(params)
 
         self.assertIsNone(self.win.auto_annotate_thread)
         self.assertIn(
-            'classes.txt', self.panel.status_label.text())
+            'classes.txt', self.win.statusBar().currentMessage())
         self.assertFalse(os.path.exists(os.path.join(
             self.label_dir, 'a.txt.labelimgx-pending')))
 
@@ -393,7 +409,11 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             self.assertFalse(self.win.canvas.isEnabled())
             self.assertFalse(self.win.file_dock.isEnabled())
             self.assertFalse(self.win.actions.create.isEnabled())
+            self.assertFalse(self.win.actions.openDir.isEnabled())
+            self.assertFalse(self.win.actions.changeSaveDir.isEnabled())
             self.assertFalse(self.win.actions.openNext.isEnabled())
+            self.assertTrue(self.win.tools.isEnabled())
+            self.assertTrue(self.win.actions.autoAnnotate.isEnabled())
             with mock.patch.object(self.win, '_save_file') as save_file:
                 self.win.save_file()
                 save_file.assert_not_called()
@@ -411,6 +431,41 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertEqual(
             self.win.actions.create.isEnabled(), original_create_state)
 
+    def test_running_job_blocks_format_save_dir_and_analysis_changes(self):
+        thread = mock.Mock()
+        thread.isRunning.return_value = True
+        self.win.auto_annotate_thread = thread
+        self.win.auto_annotate_running = True
+        original_format = self.win.label_file_format
+        original_save_dir = self.win.default_save_dir
+        try:
+            self.win.change_format()
+            self.assertEqual(self.win.label_file_format, original_format)
+
+            with mock.patch(
+                    'labelImg.QFileDialog.getExistingDirectory') as chooser:
+                self.win.change_save_dir_dialog()
+                chooser.assert_not_called()
+                self.win.open_dir_dialog()
+                chooser.assert_not_called()
+            self.assertEqual(self.win.default_save_dir, original_save_dir)
+
+            other_dir = os.path.join(self.root_dir.name, 'other-images')
+            os.mkdir(other_dir)
+            original_image_dir = self.win.dir_name
+            self.win.import_dir_images(other_dir)
+            self.assertEqual(self.win.dir_name, original_image_dir)
+
+            self.win.show_dataset_analysis_page()
+            self.assertFalse(self.win.analysis_mode)
+            self.assertIn(
+                'Cancel AI annotation',
+                self.win.statusBar().currentMessage())
+        finally:
+            self.win.auto_annotate_thread = None
+            self.win.auto_annotate_running = False
+            self.win.update_auto_annotate_controls()
+
     def test_empty_detection_is_editable_pending_negative_candidate(self):
         self._run_detection_and_wait([])
         label_path = os.path.join(self.label_dir, 'a.txt')
@@ -423,7 +478,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertIn('no detections', self.win.annotation_status_label.text())
         self.assertFalse(self.win.canvas.no_object_status)
 
-        self.panel.review_button.click()
+        self.win.auto_approve_next_button.click()
         self.assertTrue(os.path.isfile(label_path))
         self.assertEqual(os.path.getsize(label_path), 0)
         self.assertTrue(self.win.canvas.no_object_status)
@@ -453,7 +508,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertEqual(
             self.win.canvas.shapes[1].line_color, AI_BOX_LINE_COLOR)
 
-        self.panel.review_button.click()
+        self.win.auto_approve_next_button.click()
         with open(label_path) as stream:
             self.assertEqual(len(stream.read().splitlines()), 2)
         self.assertFalse(is_pending(label_path))
@@ -468,7 +523,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertTrue(image.save(second_path))
         self.win.import_dir_images(self.image_dir)
         self._run_detection_and_wait([DETECTIONS[0]])
-        self.panel.review_next_button.click()
+        self.win.auto_approve_next_button.click()
         self.assertTrue(os.path.isfile(os.path.join(self.label_dir, 'a.txt')))
         self.assertEqual(self.win.file_path, second_path)
 
@@ -481,7 +536,9 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         # Disk classes are authoritative even if the in-memory history is
         # stale because the first image had no label to load.
         self.win.label_hist[:] = ['stale-memory-class']
-        self.panel.prompt_edit.setText('person')
+        params = dict(self.auto_params)
+        params['classes'] = ['person']
+        self.assertTrue(self.win.apply_auto_annotate_config(params))
 
         with mock.patch('labelImg.QMessageBox.question',
                         return_value=QMessageBox.Yes), \
@@ -489,7 +546,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
                            return_value=[DETECTIONS[0]]), \
                 mock.patch('libs.auto_annotate._load_model',
                            return_value=None):
-            self.panel.batch_button.click()
+            self.win.auto_batch_button.click()
             thread = self.win.auto_annotate_thread
             self.assertIsNotNone(thread)
             loop = QEventLoop()
@@ -513,15 +570,15 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertEqual(self.win.file_count_label.text(), 'AI Pending 1/2')
         self.assertTrue(all(
             shape.dashed for shape in self.win.canvas.shapes))
-        self.assertTrue(self.panel.review_next_button.isEnabled())
-        self.panel.review_next_button.click()
+        self.assertTrue(self.win.auto_approve_next_button.isEnabled())
+        self.win.auto_approve_next_button.click()
         self.assertFalse(is_pending(first_label))
         self.assertTrue(os.path.isfile(first_label))
         self.assertEqual(self.win.file_path, second_path)
         self.assertEqual(self.win.file_count_label.text(), 'AI Pending 1/1')
         self.assertTrue(all(
             shape.dashed for shape in self.win.canvas.shapes))
-        self.panel.review_button.click()
+        self.win.auto_approve_next_button.click()
         self.assertFalse(is_pending(second_label))
         self.assertTrue(os.path.isfile(second_label))
         self.assertTrue(all(
@@ -588,7 +645,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertFalse(self.win.canvas.no_object_status)
         self.assertEqual(len(self.win.canvas.shapes), 2)
         self.assertTrue(is_pending(negative_path))
-        self.panel.review_button.click()
+        self.win.auto_approve_next_button.click()
         self.assertTrue(os.path.isfile(negative_path))
         self.assertGreater(os.path.getsize(negative_path), 0)
         self.assertFalse(any(
@@ -605,23 +662,47 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         with mock.patch('libs.auto_annotate._load_model') as load_model:
             load_model.side_effect = raise_missing
             loop = QEventLoop()
-            self.panel.prompt_edit.setText('person')
-            self.panel.run_button.click()
+            self.win.auto_run_button.click()
             thread = self.win.auto_annotate_thread
             thread.finished.connect(loop.quit)
             QTimer.singleShot(3000, loop.quit)
             loop.exec_()
 
-        self.assertIn('pip install', self.panel.status_label.text())
+        self.assertIn('pip install', self.win.statusBar().currentMessage())
         self.assertEqual(len(self.win.canvas.proposals), 0)
         self.assertEqual(len(self.win.canvas.shapes), 0)
         self.assertFalse(self.win.dirty)
 
-    def test_panel_accepts_ascii_and_chinese_semicolon_separators(self):
-        self.panel.prompt_edit.setText(u'person; car；dog，bus')
+    def test_dialog_accepts_ascii_and_chinese_semicolon_separators(self):
+        dialog = self.win.auto_annotate_dialog
+        dialog.prepare({}, False, [])
+        dialog.classes_edit.setText(u'person; car；dog，bus')
         self.assertEqual(
-            self.panel.get_params()['classes'],
+            dialog.get_params()['classes'],
             ['person', 'car', 'dog', 'bus'])
+
+    def test_clicking_active_icon_requests_worker_cancellation(self):
+        worker = mock.Mock()
+        thread = mock.Mock()
+        thread.isRunning.return_value = True
+        self.win.auto_annotate_worker = worker
+        self.win.auto_annotate_thread = thread
+        self.win.auto_annotate_running = True
+        try:
+            self.win.show_auto_annotate_dialog()
+
+            worker.cancel.assert_called_once_with()
+            self.assertTrue(self.win.auto_annotate_cancel_requested)
+            self.assertFalse(self.win.actions.autoAnnotate.isEnabled())
+            self.assertIn(
+                'Cancelling',
+                self.win.statusBar().currentMessage())
+        finally:
+            self.win.auto_annotate_worker = None
+            self.win.auto_annotate_thread = None
+            self.win.auto_annotate_running = False
+            self.win.auto_annotate_cancel_requested = False
+            self.win.update_auto_annotate_controls()
 
     def test_shutdown_requests_cancel_without_terminating_thread(self):
         worker = mock.Mock()
@@ -636,3 +717,34 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         finally:
             self.win.auto_annotate_worker = None
             self.win.auto_annotate_thread = None
+            self.win.auto_annotate_cancel_requested = False
+
+    def test_worker_is_deleted_when_single_detection_thread_finishes(self):
+        with mock.patch('libs.auto_annotate.detect_objects',
+                        return_value=[DETECTIONS[0]]), \
+                mock.patch('libs.auto_annotate._load_model',
+                           return_value=None):
+            self.win.auto_run_button.click()
+            worker = self.win.auto_annotate_worker
+            thread = self.win.auto_annotate_thread
+            self.assertIsNotNone(worker)
+            self.assertIsNotNone(thread)
+            loop = QEventLoop()
+            thread.finished.connect(loop.quit)
+            QTimer.singleShot(3000, loop.quit)
+            loop.exec_()
+            self.app.processEvents()
+
+        self.assertTrue(sip.isdeleted(worker))
+        self.assertIsNone(self.win.auto_annotate_worker)
+        self.assertIsNone(self.win.auto_annotate_thread)
+
+    def test_single_detection_recomputes_save_state_after_dirty_input(self):
+        self._add_manual_shape()
+        self.assertTrue(self.win.actions.save.isEnabled())
+
+        self._run_detection_and_wait([DETECTIONS[0]])
+
+        self.assertFalse(self.win.dirty)
+        self.assertFalse(self.win.actions.save.isEnabled())
+        self.assertTrue(self.win.actions.saveAs.isEnabled())

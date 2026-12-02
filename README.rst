@@ -38,9 +38,10 @@ Current extensions
   geometry, image sizes, and data-quality issues.
 * Detect objects on the current image with a zero-shot model (Grounding DINO)
   from the dedicated ``Auto Annotate`` action at the bottom of the left
-  toolbar (``Ctrl+Shift+Z``). Detections immediately become editable purple
-  dashed boxes: move, resize, delete or supplement them, then approve the
-  corrected image as a whole.
+  toolbar (``Ctrl+Shift+Z``). Configure it in a compact dialog; its icon
+  turns purple while configured. Detections immediately become editable
+  purple dashed boxes: move, resize, delete or supplement them, then approve
+  the corrected image as a whole.
 * Batch-detect every unannotated image and persist the results as ``AI
   Pending``. A separate review sidecar keeps provisional labels out of the
   reviewed count until a human explicitly confirms each image.
@@ -67,10 +68,20 @@ Auto annotate (zero-shot detection)
 -----------------------------------
 
 The dedicated ``Auto Annotate`` action at the bottom of the left toolbar
-(``Ctrl+Shift+Z``) opens the ``Auto Annotate`` dock. Enter the classes to
-search for (comma separated; prefilled with the known label history), pick
-the model and thresholds, then run detection for the current image. The
-feature ports the zero-shot pre-annotation of
+(``Ctrl+Shift+Z``) opens a modal configuration dialog. Enter the classes to
+search for (comma separated; prefilled with the known label history), pick the
+open-vocabulary model and thresholds, then choose ``Apply``. The toolbar icon
+turns purple while the configuration is active; reopen the dialog to edit or
+disable it. ``Custom Model`` is visible as a disabled placeholder for a future
+user-trained-model workflow and is not available in this release.
+
+After applying a configuration, use the three buttons under the canvas:
+``Run Detection``, ``Batch Unannotated``, and ``Approve + Next``. Inference
+progress is shown briefly in the main status bar instead of a separate dock.
+While inference is running, the left ``Auto Annotate`` action becomes the
+cancel entry.
+
+The feature ports the zero-shot pre-annotation of
 `VisioFirm <https://github.com/OschAI/VisioFirm>`_ and runs the same
 Grounding DINO model, but loads it through HuggingFace ``transformers`` so it
 installs with plain pip and also works on CPU.
@@ -87,11 +98,11 @@ Before a single-image AI result is saved, an existing ``classes.txt`` is
 reloaded as the authoritative class-ID order. If non-empty YOLO labels exist
 without ``classes.txt``, auto annotation stops rather than guessing a mapping.
 
-``Approve Image`` saves the corrected image and promotes it to a reviewed
-YOLO label; ``Approve + Next`` also opens the next image in the active filter.
-Review is intentionally image-level rather than a second per-box checkbox
-workflow. Approval clears the AI-pending provenance and restores every box to
-its normal class color and solid outline.
+``Approve + Next`` saves the corrected image, promotes it to a reviewed YOLO
+label, and opens the next image in the active filter. Review is intentionally
+image-level rather than a second per-box checkbox workflow. Approval clears
+the AI-pending provenance and restores every box to its normal class color and
+solid outline.
 
 When AI is rerun on an already reviewed image, its last reviewed ``.txt`` is
 kept as the training-ready version while the new edit is pending. Approval
@@ -105,8 +116,8 @@ result is stored as ``<image>.txt.labelimgx-pending`` plus an entry in
 not see the pending extension. This includes empty AI results: an empty result
 is *not* treated as a confirmed negative until a human reviews it. Use the
 ``AI Pending`` file-list filter, inspect/edit each image, then choose
-``Approve Image`` or ``Approve + Next``. Approval atomically
-promotes the pending file to the normal YOLO ``.txt`` path.
+``Approve + Next``. Approval atomically promotes the pending file to the
+normal YOLO ``.txt`` path.
 
 While a batch is running, canvas editing, manual saving, and image navigation
 are locked to prevent the worker and the annotator from writing the same
@@ -168,7 +179,7 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post17``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post18``
 instead of ``main`` once the tag has been published.
 
 The project is based on the archived `HumanSignal/labelImg

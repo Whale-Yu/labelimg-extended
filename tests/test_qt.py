@@ -5,7 +5,7 @@ from unittest import TestCase, mock
 
 from PyQt5.QtCore import QEventLoop, QPointF, QTimer, Qt
 from PyQt5.QtGui import QImage
-from PyQt5.QtWidgets import QHeaderView, QToolButton
+from PyQt5.QtWidgets import QDialog, QHeaderView, QToolButton
 
 from labelImg import get_main_app
 from libs.constants import FORMAT_YOLO
@@ -240,10 +240,12 @@ class TestMainWindow(TestCase):
         self.assertTrue(self.win.analysis_mode)
         self.assertIs(
             self.win.central_stack.currentWidget(), self.win.analysis_page)
+        self.assertTrue(self.win.auto_annotate_bar.isHidden())
         self.win.show_annotation_page()
         self.assertFalse(self.win.analysis_mode)
         self.assertIs(
             self.win.central_stack.currentWidget(), self.win.scroll_area)
+        self.assertFalse(self.win.auto_annotate_bar.isHidden())
 
     def test_auto_annotate_is_a_separate_bottom_toolbar_action(self):
         auto_annotate = self.win.actions.autoAnnotate
@@ -258,6 +260,33 @@ class TestMainWindow(TestCase):
         self.assertEqual(
             auto_annotate.shortcut().toString(), 'Ctrl+Shift+Z')
         self.assertFalse(auto_annotate.icon().isNull())
+        self.assertFalse(hasattr(self.win, 'auto_annotate_dock'))
+        self.assertEqual(
+            [self.win.auto_run_button.text(),
+             self.win.auto_batch_button.text(),
+             self.win.auto_approve_next_button.text()],
+            ['Run Detection', 'Batch Unannotated', 'Approve + Next'])
+
+        neutral_icon = auto_annotate.icon().pixmap(32, 32).toImage()
+        with mock.patch.object(
+                self.win.auto_annotate_dialog, 'exec_',
+                return_value=QDialog.Rejected) as open_dialog:
+            auto_annotate.trigger()
+            open_dialog.assert_called_once_with()
+        self.assertFalse(self.win.auto_annotate_configured)
+
+        self.assertTrue(self.win.apply_auto_annotate_config({
+            'classes': ['person'],
+            'model': 'tiny',
+            'box_threshold': 0.35,
+            'text_threshold': 0.25,
+        }))
+        self.assertNotEqual(
+            auto_annotate.icon().pixmap(32, 32).toImage(), neutral_icon)
+        self.assertIn('disable', auto_annotate.toolTip().lower())
+        self.win.disable_auto_annotate_config()
+        self.assertEqual(
+            auto_annotate.icon().pixmap(32, 32).toImage(), neutral_icon)
 
         for toolbar_actions in (
                 self.win.actions.beginner, self.win.actions.advanced):

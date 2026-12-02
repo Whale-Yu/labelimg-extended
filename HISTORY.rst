@@ -1,6 +1,18 @@
 History
 =======
 
+1.8.6.post18
+------------
+
+* Replaced the crowded Auto Annotate dock with a focused modal configuration
+  dialog for classes, model, and detection thresholds.
+* Added a disabled ``Custom Model`` mode placeholder for a future
+  user-trained-model workflow and a purple configured-state toolbar icon.
+* Consolidated annotation actions into three canvas-bottom buttons: ``Run
+  Detection``, ``Batch Unannotated``, and ``Approve + Next``.
+* Moved inference progress to the main status bar and made the left toolbar
+  action the cancellation entry while an AI job is running.
+
 1.8.6.post17
 ------------
 

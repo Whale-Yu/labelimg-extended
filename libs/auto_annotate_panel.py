@@ -1,19 +1,23 @@
 # -*- coding: utf-8 -*-
-"""Dock panel for editable zero-shot annotation and image review."""
+"""Modal configuration dialog for zero-shot pre-annotation."""
 
 try:
-    from PyQt5.QtCore import pyqtSignal
+    from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import (
-        QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit,
-        QPushButton, QVBoxLayout, QWidget)
+        QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout,
+        QLabel, QLineEdit, QPushButton, QVBoxLayout)
 except ImportError:
-    from PyQt4.QtCore import pyqtSignal
+    from PyQt4.QtCore import Qt
     from PyQt4.QtGui import (
-        QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit,
-        QPushButton, QVBoxLayout, QWidget)
+        QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout,
+        QLabel, QLineEdit, QPushButton, QVBoxLayout)
 
 from libs.zero_shot_detector import (
-    DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD, ZERO_SHOT_MODELS)
+    DEFAULT_BOX_THRESHOLD, DEFAULT_MODEL, DEFAULT_TEXT_THRESHOLD,
+    ZERO_SHOT_MODELS)
+
+
+DISABLE_RESULT = 2
 
 _MODEL_LABELS = {
     'tiny': 'Grounding DINO tiny (fast, default)',
@@ -27,162 +31,186 @@ def _classes_from_text(text):
     return [part.strip() for part in normalized.split(',') if part.strip()]
 
 
-class AutoAnnotatePanel(QWidget):
-    """Configure detection and approve the edited image as a whole."""
+class AutoAnnotateConfigDialog(QDialog):
+    """Configure AI pre-annotation without starting an inference job."""
 
-    run_requested = pyqtSignal(dict)
-    batch_requested = pyqtSignal(dict)
-    cancel_requested = pyqtSignal()
-    review_requested = pyqtSignal()
-    review_next_requested = pyqtSignal()
+    DISABLE_RESULT = DISABLE_RESULT
 
     def __init__(self, parent=None):
-        super(AutoAnnotatePanel, self).__init__(parent)
-        self._running = False
-        self._review_pending = False
+        super(AutoAnnotateConfigDialog, self).__init__(parent)
+        self.setWindowTitle(u'AI Pre-annotator Configuration')
+        self.setModal(True)
+        self.setMinimumWidth(560)
+        self.setStyleSheet(
+            u'QDialog { background-color: #f3f6fb; }'
+            u'QLabel#dialogTitle { color: #263b52; font-size: 20px; '
+            u'font-weight: bold; }'
+            u'QLabel#sectionLabel { color: #34495e; font-weight: bold; }'
+            u'QLineEdit, QComboBox, QDoubleSpinBox { background: white; '
+            u'border: 1px solid #cbd5e1; border-radius: 4px; padding: 5px; }'
+            u'QPushButton#selectedMode { background-color: #6c63d9; '
+            u'color: white; border: 1px solid #5b52ca; border-radius: 5px; '
+            u'padding: 8px; font-weight: bold; }'
+            u'QPushButton#customMode { padding: 8px; }'
+            u'QPushButton#applyButton { background-color: #6c63d9; '
+            u'color: white; border: none; border-radius: 4px; padding: 7px 18px; '
+            u'font-weight: bold; }'
+            u'QPushButton#disableButton { color: #475569; }'
+            u'QLabel#errorLabel { color: #b42318; }')
 
-        self.prompt_edit = QLineEdit()
-        self.prompt_edit.setPlaceholderText(
-            u'person, car, dog  (comma separated / 逗号分隔类名)')
-        prompt_layout = QHBoxLayout()
-        prompt_layout.addWidget(QLabel(u'Classes / 类名'))
-        prompt_layout.addWidget(self.prompt_edit, 1)
+        title_label = QLabel(u'AI Pre-annotator Configuration')
+        title_label.setObjectName(u'dialogTitle')
+
+        mode_label = QLabel(u'Annotation Mode')
+        mode_label.setObjectName(u'sectionLabel')
+        self.zero_shot_button = QPushButton(u'Zero-shot Detection')
+        self.zero_shot_button.setObjectName(u'selectedMode')
+        self.zero_shot_button.setCheckable(True)
+        self.zero_shot_button.setChecked(True)
+        self.zero_shot_button.clicked.connect(
+            lambda _checked=False: self.zero_shot_button.setChecked(True))
+        self.custom_model_button = QPushButton(u'Custom Model')
+        self.custom_model_button.setObjectName(u'customMode')
+        self.custom_model_button.setEnabled(False)
+        self.custom_model_button.setToolTip(u'Coming soon')
+        self.custom_model_hint = QLabel(u'Coming soon')
+        self.custom_model_hint.setStyleSheet(u'color: #7b8794;')
+
+        zero_mode_layout = QVBoxLayout()
+        zero_mode_layout.setContentsMargins(0, 0, 0, 0)
+        zero_mode_layout.addWidget(self.zero_shot_button)
+        zero_mode_layout.addWidget(QLabel(u''))
+        custom_mode_layout = QVBoxLayout()
+        custom_mode_layout.setContentsMargins(0, 0, 0, 0)
+        custom_mode_layout.addWidget(self.custom_model_button)
+        custom_mode_layout.addWidget(self.custom_model_hint)
+        mode_layout = QHBoxLayout()
+        mode_layout.addLayout(zero_mode_layout, 1)
+        mode_layout.addLayout(custom_mode_layout, 1)
+
+        self.classes_edit = QLineEdit()
+        self.classes_edit.setPlaceholderText(u'person, car, dog')
+        self.classes_edit.setToolTip(
+            u'Comma-separated class names to detect')
+        self.classes_error_label = QLabel()
+        self.classes_error_label.setObjectName(u'errorLabel')
+        self.classes_error_label.setVisible(False)
+        self.classes_edit.textChanged.connect(self._clear_classes_error)
 
         self.model_combo = QComboBox()
         for model_key in sorted(ZERO_SHOT_MODELS):
             self.model_combo.addItem(
                 _MODEL_LABELS.get(model_key, model_key), model_key)
+
         self.box_threshold_spin = QDoubleSpinBox()
         self.box_threshold_spin.setRange(0.05, 0.95)
         self.box_threshold_spin.setSingleStep(0.05)
         self.box_threshold_spin.setDecimals(2)
         self.box_threshold_spin.setValue(DEFAULT_BOX_THRESHOLD)
-        self.box_threshold_spin.setToolTip(
-            u'Minimum box confidence / 框置信度阈值 (lower = more boxes)')
+
         self.text_threshold_spin = QDoubleSpinBox()
         self.text_threshold_spin.setRange(0.05, 0.95)
         self.text_threshold_spin.setSingleStep(0.05)
         self.text_threshold_spin.setDecimals(2)
         self.text_threshold_spin.setValue(DEFAULT_TEXT_THRESHOLD)
-        self.text_threshold_spin.setToolTip(
-            u'Minimum text match / 文本匹配阈值')
-        params_layout = QHBoxLayout()
-        params_layout.addWidget(self.model_combo, 1)
-        params_layout.addWidget(QLabel(u'Box'))
-        params_layout.addWidget(self.box_threshold_spin)
-        params_layout.addWidget(QLabel(u'Text'))
-        params_layout.addWidget(self.text_threshold_spin)
 
-        self.run_button = QPushButton(u'Run Detection / 运行检测')
-        self.batch_button = QPushButton(
-            u'Batch Unannotated / 批量标注未标注图片')
-        self.batch_button.setToolTip(
-            u'Run on every unannotated image in the current file list. '
-            u'Results are saved as AI Pending and must be reviewed.')
-        self.cancel_button = QPushButton(u'Cancel / 取消')
-        self.cancel_button.setEnabled(False)
-        run_layout = QHBoxLayout()
-        run_layout.addWidget(self.run_button, 1)
-        run_layout.addWidget(self.batch_button, 1)
-        run_layout.addWidget(self.cancel_button)
+        fields_layout = QFormLayout()
+        fields_layout.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        fields_layout.addRow(u'Classes', self.classes_edit)
+        fields_layout.addRow(u'', self.classes_error_label)
+        fields_layout.addRow(u'Open-vocabulary model', self.model_combo)
+        fields_layout.addRow(u'Box threshold', self.box_threshold_spin)
+        fields_layout.addRow(u'Text threshold', self.text_threshold_spin)
 
-        self.status_label = QLabel(u'Open an image, then run detection.')
-        self.status_label.setWordWrap(True)
-        self.status_label.setStyleSheet('color: #616161;')
+        self.disable_button = QPushButton(u'Disable')
+        self.disable_button.setObjectName(u'disableButton')
+        self.disable_button.setToolTip(
+            u'Disable future runs; pending annotations are kept')
+        self.cancel_button = QPushButton(u'Cancel')
+        self.apply_button = QPushButton(u'Apply')
+        self.apply_button.setObjectName(u'applyButton')
+        self.apply_button.setDefault(True)
+        self.disable_button.clicked.connect(
+            lambda: self.done(DISABLE_RESULT))
+        self.cancel_button.clicked.connect(self.reject)
+        self.apply_button.clicked.connect(self._apply)
 
-        self.workflow_hint = QLabel(
-            u'Dashed boxes are editable AI-pending annotations. Move, resize, '
-            u'delete or add boxes, then approve the whole image. / 虚线框可直接'
-            u'调整、删除或补标，完成后审核整张图片。')
-        self.workflow_hint.setWordWrap(True)
-        self.workflow_hint.setStyleSheet(
-            u'padding: 5px; color: #7f3f00; background-color: #fff8e1;')
-
-        self.review_button = QPushButton(
-            u'Approve Image / 审核通过')
-        self.review_next_button = QPushButton(
-            u'Approve + Next / 审核并下一张')
-        self.review_button.setToolTip(
-            u'Save current edits and mark the whole image as reviewed.')
-        self.review_button.setEnabled(False)
-        self.review_next_button.setEnabled(False)
-        review_layout = QHBoxLayout()
-        review_layout.addWidget(self.review_button, 1)
-        review_layout.addWidget(self.review_next_button, 1)
+        buttons_layout = QHBoxLayout()
+        buttons_layout.addWidget(self.disable_button)
+        buttons_layout.addStretch(1)
+        buttons_layout.addWidget(self.cancel_button)
+        buttons_layout.addWidget(self.apply_button)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(4)
-        layout.addLayout(prompt_layout)
-        layout.addLayout(params_layout)
-        layout.addLayout(run_layout)
-        layout.addWidget(self.status_label)
-        layout.addWidget(self.workflow_hint)
-        layout.addLayout(review_layout)
-        layout.addStretch(1)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+        layout.addWidget(title_label)
+        layout.addWidget(mode_label)
+        layout.addLayout(mode_layout)
+        layout.addLayout(fields_layout)
+        layout.addSpacing(6)
+        layout.addLayout(buttons_layout)
 
-        self.run_button.clicked.connect(self._emit_run)
-        self.batch_button.clicked.connect(self._emit_batch)
-        self.cancel_button.clicked.connect(self.cancel_requested.emit)
-        self.review_button.clicked.connect(self.review_requested.emit)
-        self.review_next_button.clicked.connect(
-            self.review_next_requested.emit)
+    @staticmethod
+    def _normalise_classes(value):
+        if isinstance(value, str):
+            return _classes_from_text(value)
+        if isinstance(value, (list, tuple)):
+            return [
+                str(item).strip() for item in value
+                if str(item).strip()
+            ]
+        return []
 
-    def _emit_run(self):
-        classes = _classes_from_text(self.prompt_edit.text())
-        self.run_requested.emit({
-            'classes': classes,
-            'model': self.model_combo.currentData(),
-            'box_threshold': self.box_threshold_spin.value(),
-            'text_threshold': self.text_threshold_spin.value(),
-        })
+    def prepare(self, params, configured, fallback_classes):
+        """Populate the dialog for one use without applying any changes."""
+        params = params if isinstance(params, dict) else {}
+        classes = self._normalise_classes(params.get('classes'))
+        if not classes:
+            classes = self._normalise_classes(fallback_classes)
+        self.classes_edit.setText(u', '.join(classes))
 
-    def _emit_batch(self):
-        self.batch_requested.emit(self.get_params())
+        model = params.get('model', DEFAULT_MODEL)
+        model_index = self.model_combo.findData(model)
+        if model_index < 0:
+            model_index = self.model_combo.findData(DEFAULT_MODEL)
+        if model_index >= 0:
+            self.model_combo.setCurrentIndex(model_index)
+
+        try:
+            box_threshold = float(params.get(
+                'box_threshold', DEFAULT_BOX_THRESHOLD))
+        except (TypeError, ValueError):
+            box_threshold = DEFAULT_BOX_THRESHOLD
+        try:
+            text_threshold = float(params.get(
+                'text_threshold', DEFAULT_TEXT_THRESHOLD))
+        except (TypeError, ValueError):
+            text_threshold = DEFAULT_TEXT_THRESHOLD
+        self.box_threshold_spin.setValue(box_threshold)
+        self.text_threshold_spin.setValue(text_threshold)
+
+        self.disable_button.setVisible(bool(configured))
+        self.zero_shot_button.setChecked(True)
+        self._clear_classes_error()
+        self.setResult(QDialog.Rejected)
 
     def get_params(self):
         return {
-            'classes': _classes_from_text(self.prompt_edit.text()),
+            'classes': _classes_from_text(self.classes_edit.text()),
             'model': self.model_combo.currentData(),
             'box_threshold': self.box_threshold_spin.value(),
             'text_threshold': self.text_threshold_spin.value(),
         }
 
-    def set_prompts(self, classes):
-        """Prefill the classes field (e.g. from the label history)."""
-        self.prompt_edit.setText(u', '.join(classes))
+    def _clear_classes_error(self, _text=None):
+        self.classes_error_label.clear()
+        self.classes_error_label.setVisible(False)
 
-    def set_running(self, running):
-        """Prevent review while inference is still changing the image."""
-        self._running = bool(running)
-        self.run_button.setEnabled(not running)
-        self.batch_button.setEnabled(not running)
-        self.cancel_button.setEnabled(running)
-        self.review_button.setEnabled(
-            self._review_pending and not self._running)
-        self.review_next_button.setEnabled(
-            self._review_pending and not self._running)
-
-    def set_review_pending(self, pending):
-        self._review_pending = bool(pending)
-        self.review_button.setEnabled(
-            self._review_pending and not self._running)
-        self.review_next_button.setEnabled(
-            self._review_pending and not self._running)
-
-    def set_status(self, text, state='neutral'):
-        colors = {
-            'neutral': '#616161',
-            'success': '#1b5e20',
-            'warning': '#e65100',
-            'error': '#b71c1c',
-        }
-        self.status_label.setStyleSheet(
-            'color: {}; font-weight: {};'.format(
-                colors.get(state, colors['neutral']),
-                'bold' if state != 'neutral' else 'normal'))
-        self.status_label.setText(text)
-
-    def clear(self):
-        """Compatibility hook; editable annotations live on the canvas."""
-        return None
+    def _apply(self):
+        if not _classes_from_text(self.classes_edit.text()):
+            self.classes_error_label.setText(u'Enter at least one class.')
+            self.classes_error_label.setVisible(True)
+            self.classes_edit.setFocus()
+            return
+        self.accept()

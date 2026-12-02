@@ -56,7 +56,7 @@ from libs.dataset_analysis_page import DatasetAnalysisPage
 from libs.auto_annotate import (
     AI_BOX_FILL_COLOR, AI_BOX_LINE_COLOR, AutoAnnotateWorker,
     BatchAutoAnnotateWorker, build_proposal_records)
-from libs.auto_annotate_panel import AutoAnnotatePanel
+from libs.auto_annotate_panel import AutoAnnotateConfigDialog
 from libs.annotation_review import (
     PENDING_SUFFIX, is_pending, mark_pending, mark_reviewed,
     pending_annotation_path, pending_details)
@@ -215,45 +215,25 @@ class MainWindow(QMainWindow, WindowMixin):
         self.auto_annotate_worker = None
         self.batch_auto_annotate_running = False
         self._batch_ui_state = None
-        self.auto_annotate_panel = AutoAnnotatePanel(self)
-        self.auto_annotate_dock = QDockWidget(u'Auto Annotate', self)
-        self.auto_annotate_dock.setObjectName(u'auto_annotate')
-        self.auto_annotate_dock.setWidget(self.auto_annotate_panel)
-        auto_title_widget = QWidget()
-        auto_title_widget.setStyleSheet(
-            u'background-color: #fff3e0; border-bottom: 1px solid #ffcc80;')
-        auto_title_layout = QHBoxLayout(auto_title_widget)
-        auto_title_layout.setContentsMargins(8, 4, 8, 4)
-        self.auto_annotate_dock_title_label = QLabel(
-            u'Auto Annotate / 自动标注')
-        self.auto_annotate_dock_title_label.setStyleSheet(
-            u'font-weight: bold; color: #e65100; border: none;')
-        auto_title_layout.addWidget(self.auto_annotate_dock_title_label)
-        auto_title_layout.addStretch(1)
-        self.auto_annotate_dock.setTitleBarWidget(auto_title_widget)
-        self.auto_annotate_panel.run_requested.connect(
-            self.run_auto_annotate)
-        self.auto_annotate_panel.batch_requested.connect(
-            self.run_batch_auto_annotate)
-        self.auto_annotate_panel.cancel_requested.connect(
-            self.cancel_auto_annotate)
-        self.auto_annotate_panel.review_requested.connect(
-            self.confirm_ai_review)
-        self.auto_annotate_panel.review_next_requested.connect(
-            partial(self.confirm_ai_review, advance=True))
-        self.auto_annotate_panel.box_threshold_spin.setValue(
-            settings.get(SETTING_AUTO_ANNOTATE_BOX_THRESHOLD,
-                         DEFAULT_BOX_THRESHOLD))
-        self.auto_annotate_panel.text_threshold_spin.setValue(
-            settings.get(SETTING_AUTO_ANNOTATE_TEXT_THRESHOLD,
-                         DEFAULT_TEXT_THRESHOLD))
         saved_auto_model = ustr(
             settings.get(SETTING_AUTO_ANNOTATE_MODEL, u'tiny'))
-        saved_auto_model_index = \
-            self.auto_annotate_panel.model_combo.findData(saved_auto_model)
-        if saved_auto_model_index >= 0:
-            self.auto_annotate_panel.model_combo.setCurrentIndex(
-                saved_auto_model_index)
+        if saved_auto_model not in (u'tiny', u'base'):
+            saved_auto_model = u'tiny'
+        self.auto_annotate_configured = False
+        self.auto_annotate_running = False
+        self.auto_annotate_cancel_requested = False
+        self.auto_review_pending = False
+        self.auto_annotate_params = {
+            'classes': [],
+            'model': saved_auto_model,
+            'box_threshold': float(settings.get(
+                SETTING_AUTO_ANNOTATE_BOX_THRESHOLD,
+                DEFAULT_BOX_THRESHOLD)),
+            'text_threshold': float(settings.get(
+                SETTING_AUTO_ANNOTATE_TEXT_THRESHOLD,
+                DEFAULT_TEXT_THRESHOLD)),
+        }
+        self.auto_annotate_dialog = AutoAnnotateConfigDialog(self)
 
         self.file_list_widget = QListWidget()
         self.file_list_widget.itemDoubleClicked.connect(self.file_item_double_clicked)
@@ -324,13 +304,54 @@ class MainWindow(QMainWindow, WindowMixin):
         self.central_stack = QStackedWidget()
         self.central_stack.addWidget(scroll)
         self.central_stack.addWidget(self.analysis_page)
-        self.setCentralWidget(self.central_stack)
+        self.auto_annotate_bar = QWidget()
+        self.auto_annotate_bar.setObjectName(u'autoAnnotateBar')
+        self.auto_annotate_bar.setStyleSheet(
+            u'#autoAnnotateBar { background: #f5f6f8; '
+            u'border-top: 1px solid #d7dbe2; } '
+            u'#autoAnnotateBar QPushButton { min-height: 30px; '
+            u'padding: 2px 14px; font-weight: 600; } '
+            u'#autoApproveNextButton:enabled { color: white; '
+            u'background: #7b1fa2; border: 1px solid #6a1b9a; '
+            u'border-radius: 4px; }')
+        auto_bar_layout = QHBoxLayout(self.auto_annotate_bar)
+        auto_bar_layout.setContentsMargins(8, 5, 8, 5)
+        auto_bar_layout.setSpacing(8)
+        self.auto_run_button = QPushButton(u'Run Detection')
+        self.auto_batch_button = QPushButton(u'Batch Unannotated')
+        self.auto_approve_next_button = QPushButton(u'Approve + Next')
+        self.auto_approve_next_button.setObjectName(
+            u'autoApproveNextButton')
+        self.auto_run_button.setToolTip(
+            u'Run detection on the current image')
+        self.auto_batch_button.setToolTip(
+            u'Run detection on all unannotated images')
+        self.auto_approve_next_button.setToolTip(
+            u'Approve the current pending annotation and open the next image')
+        for button in (
+                self.auto_run_button, self.auto_batch_button,
+                self.auto_approve_next_button):
+            button.setEnabled(False)
+            auto_bar_layout.addWidget(button, 1)
+        self.auto_run_button.clicked.connect(
+            self.run_configured_auto_annotate)
+        self.auto_batch_button.clicked.connect(
+            self.run_configured_batch_auto_annotate)
+        self.auto_approve_next_button.clicked.connect(
+            partial(self.confirm_ai_review, advance=True))
+
+        central_widget = QWidget()
+        central_layout = QVBoxLayout(central_widget)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(self.central_stack, 1)
+        central_layout.addWidget(self.auto_annotate_bar)
+        self.setCentralWidget(central_widget)
         self.analysis_mode = False
         self._analysis_ui_state = None
         self.addDockWidget(Qt.RightDockWidgetArea, self.class_dock)
         self.addDockWidget(Qt.RightDockWidgetArea, self.dock)
         self.addDockWidget(Qt.RightDockWidgetArea, self.file_dock)
-        self.addDockWidget(Qt.RightDockWidgetArea, self.auto_annotate_dock)
         self.class_dock.setFeatures(QDockWidget.DockWidgetFloatable)
         self.file_dock.setFeatures(QDockWidget.DockWidgetFloatable)
 
@@ -425,10 +446,9 @@ class MainWindow(QMainWindow, WindowMixin):
             u'Analyze the loaded YOLO detection dataset')
 
         auto_annotate = action(
-            u'Auto Annotate (Zero-Shot)', self.show_auto_annotate_panel,
+            u'Auto Annotate', self.show_auto_annotate_dialog,
             'Ctrl+Shift+Z', 'ai-annotate.svg',
-            u'Detect editable boxes with the zero-shot model, correct them '
-            u'on the canvas, then approve the image')
+            u'Configure AI annotation; click again while running to cancel')
 
         zoom = QWidgetAction(self)
         zoom.setDefaultWidget(self.zoom_widget)
@@ -496,7 +516,10 @@ class MainWindow(QMainWindow, WindowMixin):
         self.draw_squares_option.triggered.connect(self.toggle_draw_square)
 
         # Store actions for further handling.
-        self.actions = Struct(save=save, save_format=save_format, saveAs=save_as, open=open, close=close, resetAll=reset_all, deleteImg=delete_image,
+        self.actions = Struct(save=save, save_format=save_format, saveAs=save_as,
+                              open=open, openDir=open_dir,
+                              changeSaveDir=change_save_dir,
+                              close=close, resetAll=reset_all, deleteImg=delete_image,
                               lineColor=color1, create=create, delete=delete, edit=edit, copy=copy,
                               noObject=no_object,
                               openNext=open_next_image, openPrev=open_prev_image,
@@ -516,7 +539,7 @@ class MainWindow(QMainWindow, WindowMixin):
                               advancedContext=(create_mode, edit_mode, edit, copy,
                                                delete, shape_line_color, shape_fill_color),
                               onLoadActive=(
-                                  close, create, create_mode, edit_mode, auto_annotate),
+                                  close, create, create_mode, edit_mode),
                               onShapesPresent=(save_as, hide_all, show_all))
         self.update_annotation_status()
 
@@ -630,10 +653,9 @@ class MainWindow(QMainWindow, WindowMixin):
         self.addDockWidget(Qt.RightDockWidgetArea, self.class_dock)
         self.splitDockWidget(self.class_dock, self.dock, Qt.Vertical)
         self.splitDockWidget(self.dock, self.file_dock, Qt.Vertical)
-        self.splitDockWidget(self.file_dock, self.auto_annotate_dock, Qt.Vertical)
         self.resizeDocks(
-            [self.class_dock, self.dock, self.file_dock, self.auto_annotate_dock],
-            [220, 360, 240, 240], Qt.Vertical)
+            [self.class_dock, self.dock, self.file_dock],
+            [220, 360, 300], Qt.Vertical)
         Shape.line_color = self.line_color = QColor(settings.get(SETTING_LINE_COLOR, DEFAULT_LINE_COLOR))
         Shape.fill_color = self.fill_color = QColor(settings.get(SETTING_FILL_COLOR, DEFAULT_FILL_COLOR))
         self.canvas.set_drawing_color(self.line_color)
@@ -707,6 +729,11 @@ class MainWindow(QMainWindow, WindowMixin):
             self.refresh_file_list_annotations()
 
     def change_format(self):
+        if self.auto_annotate_job_running():
+            self.set_auto_annotate_status(
+                u'Cancel AI annotation before changing the label format.',
+                'warning')
+            return
         if self.label_file_format == LabelFileFormat.PASCAL_VOC:
             self.set_format(FORMAT_YOLO)
         elif self.label_file_format == LabelFileFormat.YOLO:
@@ -822,9 +849,9 @@ class MainWindow(QMainWindow, WindowMixin):
                         line.rstrip('\r\n') for line in stream
                     ]
             except (OSError, UnicodeError) as error:
-                self.auto_annotate_panel.set_status(
-                    u'Cannot read classes.txt safely: {} / '
-                    u'无法安全读取类别文件'.format(error), 'error')
+                self.set_auto_annotate_status(
+                    u'Cannot read classes.txt safely: {}'.format(error),
+                    'error')
                 return False
             return True
 
@@ -842,20 +869,24 @@ class MainWindow(QMainWindow, WindowMixin):
                 has_mapped_rows = any(
                     os.path.getsize(path) > 0 for path in label_paths)
             except OSError as error:
-                self.auto_annotate_panel.set_status(
-                    u'Cannot inspect the label directory safely: {} / '
-                    u'无法安全检查标签目录'.format(error), 'error')
+                self.set_auto_annotate_status(
+                    u'Cannot inspect the label directory safely: {}'.format(
+                        error), 'error')
                 return False
             if has_mapped_rows:
-                self.auto_annotate_panel.set_status(
+                self.set_auto_annotate_status(
                     u'Auto annotate stopped: existing YOLO labels have no '
-                    u'classes.txt, so class IDs cannot be preserved / '
-                    u'已有 YOLO 标签但缺少 classes.txt，无法保留类别 ID',
+                    u'classes.txt, so class IDs cannot be preserved.',
                     'error')
                 return False
         return True
 
     def show_dataset_analysis_page(self, _value=False):
+        if self.auto_annotate_job_running():
+            self.set_auto_annotate_status(
+                u'Cancel AI annotation before opening Dataset Analysis.',
+                'warning')
+            return
         if self.dirty:
             QMessageBox.information(
                 self, u'Dataset Analysis',
@@ -869,13 +900,14 @@ class MainWindow(QMainWindow, WindowMixin):
                 self.class_dock: self.class_dock.isVisible(),
                 self.dock: self.dock.isVisible(),
                 self.file_dock: self.file_dock.isVisible(),
-                self.auto_annotate_dock: self.auto_annotate_dock.isVisible(),
+                self.auto_annotate_bar: self.auto_annotate_bar.isVisible(),
             }
         self.analysis_mode = True
         for widget in (self.tools, self.class_dock, self.dock, self.file_dock,
-                       self.auto_annotate_dock):
+                       self.auto_annotate_bar):
             widget.hide()
         self.central_stack.setCurrentWidget(self.analysis_page)
+        self.update_auto_annotate_controls()
 
         if self.label_file_format != LabelFileFormat.YOLO:
             self.analysis_page.set_context([], None, [], auto_start=False)
@@ -912,6 +944,7 @@ class MainWindow(QMainWindow, WindowMixin):
             for widget, visible in self._analysis_ui_state.items():
                 widget.setVisible(visible)
         self._analysis_ui_state = None
+        self.update_auto_annotate_controls()
         self.canvas.setFocus(Qt.OtherFocusReason)
 
     def refresh_yolo_class_panel(self):
@@ -936,33 +969,153 @@ class MainWindow(QMainWindow, WindowMixin):
     # Auto annotate (zero-shot detection with manual approval)
     # ------------------------------------------------------------------
 
-    def show_auto_annotate_panel(self, _value=False):
-        """Open the Auto Annotate dock, prefilling known classes."""
-        self.auto_annotate_dock.show()
-        self.auto_annotate_dock.raise_()
-        if not self.auto_annotate_panel.prompt_edit.text().strip():
-            self.auto_annotate_panel.set_prompts(self.label_hist)
-        self.auto_annotate_panel.prompt_edit.setFocus()
+    def auto_annotate_job_running(self):
+        thread = self.auto_annotate_thread
+        return bool(
+            self.auto_annotate_running or
+            (thread is not None and thread.isRunning()))
+
+    def set_auto_annotate_status(self, text, state='neutral'):
+        """Show one concise, single-language AI status in the status bar."""
+        message = u' '.join(ustr(text).split())
+        if state == 'neutral':
+            self.statusBar().showMessage(message)
+        else:
+            self.status(message, 12000)
+
+    def update_auto_annotate_controls(self):
+        """Render configuration, worker, and review state independently."""
+        running = self.auto_annotate_job_running()
+        has_image = bool(getattr(self, 'file_path', None))
+        is_yolo = self.label_file_format == LabelFileFormat.YOLO
+        idle_annotation_page = not running and not self.analysis_mode
+
+        if hasattr(self, 'auto_run_button'):
+            self.auto_run_button.setEnabled(
+                self.auto_annotate_configured and has_image and is_yolo and
+                idle_annotation_page and not self.auto_review_pending)
+            self.auto_batch_button.setEnabled(
+                self.auto_annotate_configured and bool(self.m_img_list) and
+                is_yolo and idle_annotation_page and not self.dirty)
+            self.auto_approve_next_button.setEnabled(
+                self.auto_review_pending and has_image and is_yolo and
+                idle_annotation_page)
+            if self.auto_review_pending:
+                self.auto_run_button.setToolTip(
+                    u'Approve the current AI Pending image before rerunning')
+            elif not self.auto_annotate_configured:
+                self.auto_run_button.setToolTip(
+                    u'Configure Auto Annotate from the left toolbar first')
+            else:
+                self.auto_run_button.setToolTip(
+                    u'Run detection on the current image')
+            if not self.auto_annotate_configured:
+                self.auto_batch_button.setToolTip(
+                    u'Configure Auto Annotate from the left toolbar first')
+            else:
+                self.auto_batch_button.setToolTip(
+                    u'Run detection on all unannotated images')
+
+        actions = getattr(self, 'actions', None)
+        action = getattr(actions, 'autoAnnotate', None)
+        if action is not None:
+            icon_name = (
+                'ai-annotate-active.svg'
+                if self.auto_annotate_configured
+                else 'ai-annotate.svg')
+            action.setIcon(new_icon(icon_name))
+            action.setEnabled(
+                not self.analysis_mode and
+                not self.auto_annotate_cancel_requested)
+            if running:
+                tip = (
+                    u'Cancellation requested; waiting for inference'
+                    if self.auto_annotate_cancel_requested else
+                    u'Cancel the running AI annotation task')
+            elif self.auto_annotate_configured:
+                tip = u'Edit or disable the active AI annotation configuration'
+            else:
+                tip = u'Configure AI annotation'
+            action.setToolTip(tip)
+            action.setStatusTip(tip)
+
+    def apply_auto_annotate_config(self, params):
+        clean_classes, _prompts = parse_classes(params.get('classes', []))
+        if not clean_classes:
+            return False
+        model = ustr(params.get('model', u'tiny'))
+        if model not in (u'tiny', u'base'):
+            model = u'tiny'
+        self.auto_annotate_params = {
+            'classes': clean_classes,
+            'model': model,
+            'box_threshold': float(params.get(
+                'box_threshold', DEFAULT_BOX_THRESHOLD)),
+            'text_threshold': float(params.get(
+                'text_threshold', DEFAULT_TEXT_THRESHOLD)),
+        }
+        self.auto_annotate_configured = True
+        self.update_auto_annotate_controls()
+        self.set_auto_annotate_status(
+            u'Auto annotate configured.', 'success')
+        return True
+
+    def disable_auto_annotate_config(self):
+        self.auto_annotate_configured = False
+        self.update_auto_annotate_controls()
+        self.set_auto_annotate_status(
+            u'Auto annotate disabled.', 'success')
+
+    def show_auto_annotate_dialog(self, _value=False):
+        """Configure AI annotation, or cancel the active worker."""
+        if self.auto_annotate_job_running():
+            self.cancel_auto_annotate()
+            return
+        self.auto_annotate_dialog.prepare(
+            self.auto_annotate_params,
+            self.auto_annotate_configured,
+            self.label_hist)
+        result = self.auto_annotate_dialog.exec_()
+        if result == QDialog.Accepted:
+            self.apply_auto_annotate_config(
+                self.auto_annotate_dialog.get_params())
+        elif result == self.auto_annotate_dialog.DISABLE_RESULT:
+            self.disable_auto_annotate_config()
+
+    def run_configured_auto_annotate(self):
+        if not self.auto_annotate_configured:
+            self.show_auto_annotate_dialog()
+            return
+        self.run_auto_annotate(dict(self.auto_annotate_params))
+
+    def run_configured_batch_auto_annotate(self):
+        if not self.auto_annotate_configured:
+            self.show_auto_annotate_dialog()
+            return
+        self.run_batch_auto_annotate(dict(self.auto_annotate_params))
 
     def run_auto_annotate(self, params):
         if self.analysis_mode:
             return
         if not self.file_path:
-            self.auto_annotate_panel.set_status(
-                u'Open an image first / 请先打开图片', 'warning')
+            self.set_auto_annotate_status(
+                u'Open an image first.', 'warning')
             return
         if self.label_file_format != LabelFileFormat.YOLO:
-            self.auto_annotate_panel.set_status(
-                u'Editable AI review currently supports YOLO only / '
-                u'可编辑 AI 审核目前仅支持 YOLO', 'warning')
+            self.set_auto_annotate_status(
+                u'AI annotation currently supports YOLO only.', 'warning')
+            return
+        if self.auto_review_pending:
+            self.set_auto_annotate_status(
+                u'Approve the current AI Pending image before rerunning.',
+                'warning')
             return
         if (self.auto_annotate_thread is not None and
                 self.auto_annotate_thread.isRunning()):
             return
         if not params.get('classes'):
-            self.auto_annotate_panel.set_status(
-                u'Enter at least one class to detect / 请输入要检测的类名',
-                'warning')
+            self.set_auto_annotate_status(
+                u'Enter at least one class to detect.', 'warning')
             return
         if not self.sync_yolo_classes_for_auto_annotate():
             return
@@ -970,8 +1123,10 @@ class MainWindow(QMainWindow, WindowMixin):
         # ordinary editable shapes immediately.
         self.clear_auto_annotations()
         self._auto_annotate_target_path = self.file_path
-        self.auto_annotate_panel.set_running(True)
-        self.auto_annotate_panel.set_status(u'Starting…')
+        self.auto_annotate_running = True
+        self.auto_annotate_cancel_requested = False
+        self.update_auto_annotate_controls()
+        self.set_auto_annotate_status(u'Starting detection…')
         self.auto_annotate_thread = QThread(self)
         self.auto_annotate_worker = AutoAnnotateWorker(
             self.file_path, params['classes'],
@@ -982,7 +1137,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.auto_annotate_thread.started.connect(
             self.auto_annotate_worker.run)
         self.auto_annotate_worker.status.connect(
-            self.auto_annotate_panel.set_status)
+            self.set_auto_annotate_status)
         self.auto_annotate_worker.finished.connect(
             self._auto_annotate_finished)
         self.auto_annotate_worker.failed.connect(self._auto_annotate_failed)
@@ -991,9 +1146,11 @@ class MainWindow(QMainWindow, WindowMixin):
         for terminal_signal in (self.auto_annotate_worker.finished,
                                 self.auto_annotate_worker.failed,
                                 self.auto_annotate_worker.cancelled):
+            terminal_signal.connect(self.auto_annotate_worker.deleteLater)
             terminal_signal.connect(self.auto_annotate_thread.quit)
         self.auto_annotate_thread.finished.connect(
             self._auto_annotate_thread_finished)
+        self.set_batch_annotation_ui_locked(True)
         self.auto_annotate_thread.start()
 
     def run_batch_auto_annotate(self, params):
@@ -1001,22 +1158,20 @@ class MainWindow(QMainWindow, WindowMixin):
         if self.analysis_mode:
             return
         if self.label_file_format != LabelFileFormat.YOLO:
-            self.auto_annotate_panel.set_status(
-                u'Batch auto annotation currently supports YOLO only / '
-                u'批量自动标注目前仅支持 YOLO', 'warning')
+            self.set_auto_annotate_status(
+                u'Batch annotation currently supports YOLO only.', 'warning')
             return
         if (self.auto_annotate_thread is not None and
                 self.auto_annotate_thread.isRunning()):
             return
         if self.dirty:
-            self.auto_annotate_panel.set_status(
-                u'Save or discard current edits before starting a batch / '
-                u'开始批量任务前请先保存或放弃当前修改', 'warning')
+            self.set_auto_annotate_status(
+                u'Save or discard current edits before starting a batch.',
+                'warning')
             return
         if not params.get('classes'):
-            self.auto_annotate_panel.set_status(
-                u'Enter at least one class to detect / 请输入要检测的类名',
-                'warning')
+            self.set_auto_annotate_status(
+                u'Enter at least one class to detect.', 'warning')
             return
 
         tasks = []
@@ -1039,14 +1194,13 @@ class MainWindow(QMainWindow, WindowMixin):
             })
 
         if duplicate_paths:
-            self.auto_annotate_panel.set_status(
+            self.set_auto_annotate_status(
                 u'Batch stopped: duplicate image basenames would overwrite '
-                u'the same label file / 存在同名图片，批量任务已停止', 'error')
+                u'the same label file.', 'error')
             return
         if not tasks:
-            self.auto_annotate_panel.set_status(
-                u'No unannotated images to process / 没有待批量处理的未标注图片',
-                'warning')
+            self.set_auto_annotate_status(
+                u'No unannotated images to process.', 'warning')
             return
 
         label_dirs = {
@@ -1054,10 +1208,9 @@ class MainWindow(QMainWindow, WindowMixin):
             for task in tasks
         }
         if len(label_dirs) != 1:
-            self.auto_annotate_panel.set_status(
+            self.set_auto_annotate_status(
                 u'Batch stopped: images resolve to multiple label folders. '
-                u'Choose one Save Directory first / 图片对应多个标签目录，请先'
-                u'选择统一的保存目录', 'error')
+                u'Choose one Save Directory first.', 'error')
             return
 
         clean_classes, _prompts = parse_classes(params['classes'])
@@ -1069,7 +1222,7 @@ class MainWindow(QMainWindow, WindowMixin):
                         classes_path, 'r', encoding='utf-8-sig') as stream:
                     batch_classes = [line.rstrip('\r\n') for line in stream]
             except (OSError, UnicodeError) as error:
-                self.auto_annotate_panel.set_status(
+                self.set_auto_annotate_status(
                     u'Cannot read classes.txt: {}'.format(error), 'error')
                 return
         else:
@@ -1079,10 +1232,10 @@ class MainWindow(QMainWindow, WindowMixin):
                 name.lower() != 'classes.txt'
             ] if os.path.isdir(label_dir) else []
             if existing_labels:
-                self.auto_annotate_panel.set_status(
+                self.set_auto_annotate_status(
                     u'Batch stopped: existing YOLO labels have no '
-                    u'classes.txt, so class IDs cannot be preserved / '
-                    u'已有标签但缺少 classes.txt，无法安全批量标注', 'error')
+                    u'classes.txt, so class IDs cannot be preserved.',
+                    'error')
                 return
             batch_classes = []
         for class_name in clean_classes:
@@ -1093,17 +1246,17 @@ class MainWindow(QMainWindow, WindowMixin):
             self, u'Batch Auto Annotate',
             u'Run AI detection on {} unannotated image(s)?\n'
             u'Results (including empty detections) will be saved as AI '
-            u'Pending and will not count as reviewed annotations.\n\n'
-            u'对 {} 张未标注图片执行 AI 检测吗？结果（包括空结果）将保存为 '
-            u'AI 待审核，不会计入已标注。'.format(len(tasks), len(tasks)),
+            u'Pending until you approve them.'.format(len(tasks)),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
 
         self.clear_auto_annotations()
         self._auto_annotate_target_path = None
-        self.auto_annotate_panel.set_running(True)
-        self.auto_annotate_panel.set_status(
+        self.auto_annotate_running = True
+        self.auto_annotate_cancel_requested = False
+        self.update_auto_annotate_controls()
+        self.set_auto_annotate_status(
             u'Starting batch: {} image(s)…'.format(len(tasks)))
         self.batch_auto_annotate_running = True
         self.set_batch_annotation_ui_locked(True)
@@ -1117,7 +1270,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.auto_annotate_thread.started.connect(
             self.auto_annotate_worker.run)
         self.auto_annotate_worker.status.connect(
-            self.auto_annotate_panel.set_status)
+            self.set_auto_annotate_status)
         self.auto_annotate_worker.progress.connect(
             self._batch_auto_annotate_progress)
         self.auto_annotate_worker.finished.connect(
@@ -1129,6 +1282,7 @@ class MainWindow(QMainWindow, WindowMixin):
         for terminal_signal in (self.auto_annotate_worker.finished,
                                 self.auto_annotate_worker.failed,
                                 self.auto_annotate_worker.cancelled):
+            terminal_signal.connect(self.auto_annotate_worker.deleteLater)
             terminal_signal.connect(self.auto_annotate_thread.quit)
         self.auto_annotate_thread.finished.connect(
             self._auto_annotate_thread_finished)
@@ -1142,7 +1296,7 @@ class MainWindow(QMainWindow, WindowMixin):
         else:
             message = u'Batch {}/{}: {} — failed'.format(
                 completed, total, os.path.basename(image_path))
-        self.auto_annotate_panel.set_status(
+        self.set_auto_annotate_status(
             message, 'warning' if box_count < 0 else 'neutral')
 
     def _refresh_after_batch(self, result):
@@ -1160,51 +1314,53 @@ class MainWindow(QMainWindow, WindowMixin):
         completed = len(result.get('completed', []))
         failed = len(result.get('failed', []))
         state = 'success' if not failed else 'warning'
-        self.auto_annotate_panel.set_status(
-            u'Batch complete: {} AI Pending, {} failed / '
-            u'批量完成：{} 张待审核，{} 张失败'.format(
-                completed, failed, completed, failed), state)
+        self.set_auto_annotate_status(
+            u'Batch complete: {} AI Pending, {} failed.'.format(
+                completed, failed), state)
 
     def _batch_auto_annotate_cancelled(self, result):
         self._refresh_after_batch(result)
         completed = len(result.get('completed', []))
-        self.auto_annotate_panel.set_status(
+        self.set_auto_annotate_status(
             u'Batch cancelled after {} image(s); completed results remain '
-            u'AI Pending / 已取消，已完成的 {} 张仍为待审核'.format(
-                completed, completed), 'warning')
+            u'AI Pending.'.format(completed), 'warning')
 
     def _batch_auto_annotate_failed(self, message):
         self.refresh_file_list_annotations()
         self.refresh_yolo_class_panel()
-        self.auto_annotate_panel.set_status(message, 'error')
+        self.set_auto_annotate_status(message, 'error')
 
     def cancel_auto_annotate(self):
         if self.auto_annotate_worker is not None:
             self.auto_annotate_worker.cancel()
-            self.auto_annotate_panel.set_status(
-                u'Cancelling… / 取消中… (inference cannot be interrupted)')
+            self.auto_annotate_cancel_requested = True
+            self.update_auto_annotate_controls()
+            self.set_auto_annotate_status(
+                u'Cancelling after the current inference…',
+                'warning')
 
     def _auto_annotate_thread_finished(self):
-        if self.auto_annotate_worker is not None:
-            self.auto_annotate_worker.deleteLater()
         if self.auto_annotate_thread is not None:
             self.auto_annotate_thread.deleteLater()
         self.auto_annotate_worker = None
         self.auto_annotate_thread = None
-        self.auto_annotate_panel.set_running(False)
+        self.auto_annotate_running = False
+        self.auto_annotate_cancel_requested = False
         self.batch_auto_annotate_running = False
         self.set_batch_annotation_ui_locked(False)
+        self.update_auto_annotate_controls()
 
     def set_batch_annotation_ui_locked(self, locked):
-        """Prevent canvas and navigation writes while a batch worker saves."""
+        """Prevent dataset writes while any AI inference worker is active."""
         if locked:
             if self._batch_ui_state is not None:
                 return
             widgets = (
-                self.canvas, self.tools, self.dock, self.file_dock,
+                self.canvas, self.dock, self.file_dock,
                 self.class_dock)
             actions = (
-                self.actions.open, self.actions.openNext,
+                self.actions.open, self.actions.openDir,
+                self.actions.changeSaveDir, self.actions.openNext,
                 self.actions.openPrev, self.actions.save,
                 self.actions.saveAs, self.actions.save_format,
                 self.actions.close, self.actions.resetAll,
@@ -1240,6 +1396,17 @@ class MainWindow(QMainWindow, WindowMixin):
             action.setEnabled(enabled)
         for menu, enabled in state['menus']:
             menu.setEnabled(enabled)
+        has_shapes = bool(self.items_to_shapes)
+        self.actions.save.setEnabled(bool(self.dirty and self.file_path))
+        for action in self.actions.onShapesPresent:
+            action.setEnabled(has_shapes)
+        selected = bool(
+            self.canvas.selected_shape is not None and
+            self.canvas.selected_shape in self.shapes_to_items)
+        for action in (
+                self.actions.edit, self.actions.copy, self.actions.delete,
+                self.actions.shapeLineColor, self.actions.shapeFillColor):
+            action.setEnabled(selected)
         self.update_annotation_status()
 
     def _auto_annotate_finished(self, detections):
@@ -1247,9 +1414,8 @@ class MainWindow(QMainWindow, WindowMixin):
         if self.file_path != getattr(self, '_auto_annotate_target_path', None):
             # The user moved to another image while detection was
             # running; the results no longer belong to this image.
-            self.auto_annotate_panel.set_status(
-                u'Image changed; detection results discarded / '
-                u'已切换图片，检测结果丢弃')
+            self.set_auto_annotate_status(
+                u'Image changed; detection results discarded.', 'warning')
             return
         # Inference may take long enough for another process to update the
         # dataset. Re-read the class mapping immediately before the write.
@@ -1264,30 +1430,23 @@ class MainWindow(QMainWindow, WindowMixin):
                 'boxes': len(self.canvas.shapes),
                 'detected_boxes': len(records),
         }):
-            self.auto_annotate_panel.set_status(
-                u'Could not save editable AI annotations / '
-                u'无法保存 AI 待审核标注', 'error')
+            self.set_auto_annotate_status(
+                u'Could not save editable AI annotations.', 'error')
             return
         if records:
-            message = (
-                u'{} editable AI box(es) added — adjust, delete or add boxes, '
-                u'then approve the image / 已添加 {} 个可编辑 AI 框，请修正后'
-                u'审核整图'.format(len(records), len(records)))
+            message = u'Detection complete: {} box(es). Review before approval.'.format(
+                len(records))
             state = 'warning'
         else:
-            message = (
-                u'No objects detected — add missed boxes or approve as no '
-                u'object / 未检测到目标，请补标或确认无目标')
+            message = u'No objects detected. Add missing boxes or approve.'
             state = 'warning'
-        self.auto_annotate_panel.set_status(message, state)
-        self.status(u'Auto annotate: editable image pending review')
+        self.set_auto_annotate_status(message, state)
 
     def _auto_annotate_failed(self, message):
-        self.auto_annotate_panel.set_status(message, 'error')
+        self.set_auto_annotate_status(message, 'error')
 
     def _auto_annotate_cancelled(self):
-        self.auto_annotate_panel.set_status(
-            u'Detection cancelled / 已取消检测')
+        self.set_auto_annotate_status(u'Detection cancelled.', 'warning')
 
     def _add_editable_auto_shape(self, record):
         """Put one AI detection into the normal editable canvas model."""
@@ -1337,7 +1496,7 @@ class MainWindow(QMainWindow, WindowMixin):
                 annotation_path,
                 self.pending_review_details(annotation_path, details))
         except (OSError, TypeError, ValueError) as error:
-            self.auto_annotate_panel.set_status(
+            self.set_auto_annotate_status(
                 u'Could not save AI box provenance: {}'.format(error),
                 'error')
             return False
@@ -1368,7 +1527,6 @@ class MainWindow(QMainWindow, WindowMixin):
         """Clear overlays left by pre-post16 proposal-based sessions."""
         self.auto_proposals = []
         self.canvas.clear_proposals()
-        self.auto_annotate_panel.clear()
 
     def shutdown_auto_annotate(self):
         """Request cancellation; return whether the app may close safely."""
@@ -1376,9 +1534,11 @@ class MainWindow(QMainWindow, WindowMixin):
             self.auto_annotate_worker.cancel()
         thread = self.auto_annotate_thread
         if thread is not None and thread.isRunning():
-            self.auto_annotate_panel.set_status(
-                u'Waiting for inference to finish before closing / '
-                u'推理完成后才能安全关闭', 'warning')
+            self.auto_annotate_cancel_requested = True
+            self.update_auto_annotate_controls()
+            self.set_auto_annotate_status(
+                u'Waiting for inference to finish before closing.',
+                'warning')
             return False
         return True
 
@@ -1565,8 +1725,8 @@ class MainWindow(QMainWindow, WindowMixin):
         self.set_no_object_checked(self.is_negative_image and not ai_pending)
         self.canvas.set_no_object_status(
             self.is_negative_image and has_image and not ai_pending)
-        if hasattr(self, 'auto_annotate_panel'):
-            self.auto_annotate_panel.set_review_pending(ai_pending)
+        self.auto_review_pending = ai_pending
+        self.update_auto_annotate_controls()
 
         action = getattr(getattr(self, 'actions', None), 'noObject', None)
         if action is not None:
@@ -1583,18 +1743,17 @@ class MainWindow(QMainWindow, WindowMixin):
             return False
         annotation_path = self.yolo_annotation_path()
         if not is_pending(annotation_path):
-            self.auto_annotate_panel.set_status(
-                u'This image is not awaiting AI review / 当前图片不是 AI 待审核状态',
-                'warning')
+            self.set_auto_annotate_status(
+                u'This image is not awaiting AI review.', 'warning')
             return False
         if self.dirty:
             self.save_file()
             if self.dirty:
                 return False
         if not mark_reviewed(annotation_path):
-            self.auto_annotate_panel.set_status(
-                u'Pending label is missing; review state was not changed / '
-                u'待审核标签不存在，未更改审核状态', 'error')
+            self.set_auto_annotate_status(
+                u'Pending label is missing; review state was not changed.',
+                'error')
             return False
         for shape in self.canvas.shapes:
             shape.auto_generated = False
@@ -1602,8 +1761,8 @@ class MainWindow(QMainWindow, WindowMixin):
         self.canvas.update()
         self.refresh_file_item_annotation(self.file_path)
         self.update_annotation_status()
-        self.auto_annotate_panel.set_status(
-            u'Image confirmed as reviewed / 本图已确认审核', 'success')
+        self.set_auto_annotate_status(
+            u'Image confirmed as reviewed.', 'success')
         if advance:
             self.open_next_after_completion()
         return True
@@ -1693,8 +1852,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.combo_box.cb.clear()
         self.is_negative_image = False
         # Clear any overlay state left by older proposal-based sessions.
-        if hasattr(self, 'auto_annotate_panel'):
-            self.clear_auto_annotations()
+        self.clear_auto_annotations()
         self._auto_annotate_target_path = None
         self.update_annotation_status()
 
@@ -2337,14 +2495,12 @@ class MainWindow(QMainWindow, WindowMixin):
         return w / self.canvas.pixmap.width()
 
     def closeEvent(self, event):
-        if (hasattr(self, 'auto_annotate_panel') and
-                not self.shutdown_auto_annotate()):
+        if not self.shutdown_auto_annotate():
             QMessageBox.information(
                 self, u'Auto Annotate',
                 u'Inference is still running and cannot be interrupted '
                 u'safely. Cancellation was requested; close the app again '
-                u'after the current inference returns.\n\n'
-                u'推理仍在运行，已请求取消。请等待本次推理返回后再次关闭。')
+                u'after the current inference returns.')
             event.ignore()
             return
         if not self.may_continue():
@@ -2382,11 +2538,11 @@ class MainWindow(QMainWindow, WindowMixin):
         settings[SETTING_DRAW_SQUARE] = self.draw_squares_option.isChecked()
         settings[SETTING_LABEL_FILE_FORMAT] = self.label_file_format
         settings[SETTING_AUTO_ANNOTATE_BOX_THRESHOLD] = \
-            self.auto_annotate_panel.box_threshold_spin.value()
+            self.auto_annotate_params['box_threshold']
         settings[SETTING_AUTO_ANNOTATE_TEXT_THRESHOLD] = \
-            self.auto_annotate_panel.text_threshold_spin.value()
+            self.auto_annotate_params['text_threshold']
         settings[SETTING_AUTO_ANNOTATE_MODEL] = \
-            self.auto_annotate_panel.model_combo.currentData()
+            self.auto_annotate_params['model']
         settings.save()
 
     def load_recent(self, filename):
@@ -2407,8 +2563,10 @@ class MainWindow(QMainWindow, WindowMixin):
         return images
 
     def change_save_dir_dialog(self, _value=False):
-        if self.batch_auto_annotate_running:
-            self.status(u'Cancel the batch before changing the label folder')
+        if self.auto_annotate_job_running():
+            self.set_auto_annotate_status(
+                u'Cancel AI annotation before changing the label folder.',
+                'warning')
             return
         if self.default_save_dir is not None:
             path = ustr(self.default_save_dir)
@@ -2445,8 +2603,10 @@ class MainWindow(QMainWindow, WindowMixin):
             self.load_pascal_xml_by_filename(filename)
 
     def open_dir_dialog(self, _value=False, dir_path=None, silent=False):
-        if self.batch_auto_annotate_running:
-            self.status(u'Cancel the batch before opening another directory')
+        if self.auto_annotate_job_running():
+            self.set_auto_annotate_status(
+                u'Cancel AI annotation before opening another directory.',
+                'warning')
             return
         if not self.may_continue():
             return
@@ -2466,8 +2626,10 @@ class MainWindow(QMainWindow, WindowMixin):
         self.import_dir_images(target_dir_path)
 
     def import_dir_images(self, dir_path):
-        if self.batch_auto_annotate_running:
-            self.status(u'Cancel the batch before importing another directory')
+        if self.auto_annotate_job_running():
+            self.set_auto_annotate_status(
+                u'Cancel AI annotation before importing another directory.',
+                'warning')
             return
         if not self.may_continue() or not dir_path:
             return

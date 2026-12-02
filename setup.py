@@ -104,7 +104,7 @@ setup(
     include_package_data=True,
     install_requires=REQUIRED_DEP,
     extras_require={
-        # Zero-shot auto-annotate (Auto Annotate dock); see
+        # Zero-shot auto-annotate; see
         # requirements/requirements-auto-annotate.txt for details.
         'auto-annotate': ['torch', 'transformers==4.41.2', 'pillow'],
     },

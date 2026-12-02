@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"
      viewBox="0 0 64 64">
-  <!-- Dashed violet detection box: AI-assisted, still awaiting review. -->
+  <!-- Neutral state: AI annotation is available but no configuration is active. -->
   <rect x="8" y="17" width="42" height="35" rx="5"
-        fill="#f3e5f5" fill-opacity="0.72"
-        stroke="#7b1fa2" stroke-width="4" stroke-dasharray="8 5"/>
+        fill="#eceff1" fill-opacity="0.78"
+        stroke="#607d8b" stroke-width="4" stroke-dasharray="8 5"/>
   <!-- A compact detected-object/vision target. -->
-  <circle cx="29" cy="34.5" r="8.5" fill="#9c27b0"/>
+  <circle cx="29" cy="34.5" r="8.5" fill="#78909c"/>
   <circle cx="29" cy="34.5" r="3.2" fill="#ffffff"/>
-  <!-- Golden AI sparkle, deliberately oversized for small toolbar rendering. -->
+  <!-- Muted sparkle, deliberately oversized for small toolbar rendering. -->
   <path d="M51 4 L54 12 L62 15 L54 18 L51 27 L48 18 L40 15 L48 12 Z"
-        fill="#ffc107" stroke="#6d4c41" stroke-width="1.5"
+        fill="#b0bec5" stroke="#455a64" stroke-width="1.5"
         stroke-linejoin="round"/>
 </svg>
