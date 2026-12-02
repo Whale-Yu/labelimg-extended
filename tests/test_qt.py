@@ -263,9 +263,8 @@ class TestMainWindow(TestCase):
         self.assertFalse(hasattr(self.win, 'auto_annotate_dock'))
         self.assertEqual(
             [self.win.auto_run_button.text(),
-             self.win.auto_batch_button.text(),
              self.win.auto_approve_next_button.text()],
-            ['Run Detection', 'Batch Unannotated', 'Approve + Next'])
+            ['Annotate Current Image', 'Approve & Next'])
 
         neutral_icon = auto_annotate.icon().pixmap(32, 32).toImage()
         with mock.patch.object(

@@ -75,11 +75,17 @@ turns purple while the configuration is active; reopen the dialog to edit or
 disable it. ``Custom Model`` is visible as a disabled placeholder for a future
 user-trained-model workflow and is not available in this release.
 
-After applying a configuration, use the three buttons under the canvas:
-``Run Detection``, ``Batch Unannotated``, and ``Approve + Next``. Inference
-progress is shown briefly in the main status bar instead of a separate dock.
-While inference is running, the left ``Auto Annotate`` action becomes the
-cancel entry.
+The same dialog contains ``Batch Annotate`` for processing every unlabeled
+image with the displayed settings. It asks for confirmation after calculating
+the exact scope and never overwrites an existing annotation. For the current
+image, the canvas bottom contains only ``Annotate Current Image`` and
+``Approve & Next``.
+
+Single-image progress is shown briefly in the main status bar. A batch uses an
+application-modal progress window showing completed/total images and the
+current file, so the annotation interface cannot be changed until the worker
+has finished. ``Cancel Batch`` requests cooperative cancellation and keeps the
+window locked until the current inference exits safely.
 
 The feature ports the zero-shot pre-annotation of
 `VisioFirm <https://github.com/OschAI/VisioFirm>`_ and runs the same
@@ -98,7 +104,7 @@ Before a single-image AI result is saved, an existing ``classes.txt`` is
 reloaded as the authoritative class-ID order. If non-empty YOLO labels exist
 without ``classes.txt``, auto annotation stops rather than guessing a mapping.
 
-``Approve + Next`` saves the corrected image, promotes it to a reviewed YOLO
+``Approve & Next`` saves the corrected image, promotes it to a reviewed YOLO
 label, and opens the next image in the active filter. Review is intentionally
 image-level rather than a second per-box checkbox workflow. Approval clears
 the AI-pending provenance and restores every box to its normal class color and
@@ -109,19 +115,20 @@ kept as the training-ready version while the new edit is pending. Approval
 atomically replaces it; an interruption during re-review therefore does not
 destroy the previous reviewed annotation.
 
-``Batch Unannotated`` runs the same detector over every image that has no
-label file. It never overwrites an existing annotation. Each provisional
+``Batch Annotate`` runs the same detector over every image that has no label
+file. It never overwrites an existing annotation. Each provisional
 result is stored as ``<image>.txt.labelimgx-pending`` plus an entry in
 ``.labelimgx-review.json`` beside ``classes.txt``. YOLO training scanners do
 not see the pending extension. This includes empty AI results: an empty result
 is *not* treated as a confirmed negative until a human reviews it. Use the
 ``AI Pending`` file-list filter, inspect/edit each image, then choose
-``Approve + Next``. Approval atomically promotes the pending file to the
+``Approve & Next``. Approval atomically promotes the pending file to the
 normal YOLO ``.txt`` path.
 
-While a batch is running, canvas editing, manual saving, and image navigation
-are locked to prevent the worker and the annotator from writing the same
-pending label concurrently; cancel or finish the batch to resume editing.
+While a batch is running, the modal progress window blocks the entire
+annotation interface to prevent concurrent dataset changes. Cancelling waits
+for the current inference to exit; the interface is restored only after the
+worker thread has finished.
 
 The optional dependencies are not installed with the base app. From any
 working directory, install the tested detector dependency set with::
@@ -131,8 +138,8 @@ working directory, install the tested detector dependency set with::
 The first run downloads the Grounding DINO weights (~700 MB for ``tiny``)
 from the HuggingFace hub into its cache. If huggingface.co is hard to reach,
 set ``HF_ENDPOINT=https://hf-mirror.com`` before starting the app. Without
-these packages the app works normally and the panel explains what to install
-when you try to run detection.
+these packages the app works normally and its status message explains what to
+install when you try to run detection.
 
 YOLO class management
 ---------------------
@@ -179,7 +186,7 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post18``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post19``
 instead of ``main`` once the tag has been published.
 
 The project is based on the archived `HumanSignal/labelImg

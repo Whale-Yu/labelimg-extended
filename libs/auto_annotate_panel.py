@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Modal configuration dialog for zero-shot pre-annotation."""
+"""Dialogs for zero-shot pre-annotation configuration and batch progress."""
+
+import os
 
 try:
-    from PyQt5.QtCore import Qt
+    from PyQt5.QtCore import Qt, pyqtSignal
     from PyQt5.QtWidgets import (
         QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout,
-        QLabel, QLineEdit, QPushButton, QVBoxLayout)
+        QLabel, QLineEdit, QProgressBar, QPushButton, QVBoxLayout)
 except ImportError:
-    from PyQt4.QtCore import Qt
+    from PyQt4.QtCore import Qt, pyqtSignal
     from PyQt4.QtGui import (
         QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout,
-        QLabel, QLineEdit, QPushButton, QVBoxLayout)
+        QLabel, QLineEdit, QProgressBar, QPushButton, QVBoxLayout)
 
 from libs.zero_shot_detector import (
     DEFAULT_BOX_THRESHOLD, DEFAULT_MODEL, DEFAULT_TEXT_THRESHOLD,
@@ -18,6 +20,7 @@ from libs.zero_shot_detector import (
 
 
 DISABLE_RESULT = 2
+BATCH_RESULT = 3
 
 _MODEL_LABELS = {
     'tiny': 'Grounding DINO tiny (fast, default)',
@@ -35,6 +38,7 @@ class AutoAnnotateConfigDialog(QDialog):
     """Configure AI pre-annotation without starting an inference job."""
 
     DISABLE_RESULT = DISABLE_RESULT
+    BATCH_RESULT = BATCH_RESULT
 
     def __init__(self, parent=None):
         super(AutoAnnotateConfigDialog, self).__init__(parent)
@@ -55,6 +59,9 @@ class AutoAnnotateConfigDialog(QDialog):
             u'QPushButton#applyButton { background-color: #6c63d9; '
             u'color: white; border: none; border-radius: 4px; padding: 7px 18px; '
             u'font-weight: bold; }'
+            u'QPushButton#batchButton { color: #5b52ca; '
+            u'border: 1px solid #6c63d9; border-radius: 4px; '
+            u'padding: 6px 14px; font-weight: bold; }'
             u'QPushButton#disableButton { color: #475569; }'
             u'QLabel#errorLabel { color: #b42318; }')
 
@@ -127,18 +134,25 @@ class AutoAnnotateConfigDialog(QDialog):
         self.disable_button.setToolTip(
             u'Disable future runs; pending annotations are kept')
         self.cancel_button = QPushButton(u'Cancel')
+        self.batch_button = QPushButton(u'Batch Annotate')
+        self.batch_button.setObjectName(u'batchButton')
+        self.batch_button.setToolTip(
+            u'Apply these settings and annotate every unlabeled image. '
+            u'Existing annotations are not overwritten')
         self.apply_button = QPushButton(u'Apply')
         self.apply_button.setObjectName(u'applyButton')
         self.apply_button.setDefault(True)
         self.disable_button.clicked.connect(
             lambda: self.done(DISABLE_RESULT))
         self.cancel_button.clicked.connect(self.reject)
+        self.batch_button.clicked.connect(self._batch)
         self.apply_button.clicked.connect(self._apply)
 
         buttons_layout = QHBoxLayout()
         buttons_layout.addWidget(self.disable_button)
         buttons_layout.addStretch(1)
         buttons_layout.addWidget(self.cancel_button)
+        buttons_layout.addWidget(self.batch_button)
         buttons_layout.addWidget(self.apply_button)
 
         layout = QVBoxLayout(self)
@@ -207,10 +221,150 @@ class AutoAnnotateConfigDialog(QDialog):
         self.classes_error_label.clear()
         self.classes_error_label.setVisible(False)
 
-    def _apply(self):
+    def _validate_classes(self):
         if not _classes_from_text(self.classes_edit.text()):
             self.classes_error_label.setText(u'Enter at least one class.')
             self.classes_error_label.setVisible(True)
             self.classes_edit.setFocus()
+            return False
+        return True
+
+    def _apply(self):
+        if not self._validate_classes():
             return
         self.accept()
+
+    def _batch(self):
+        if not self._validate_classes():
+            return
+        self.done(BATCH_RESULT)
+
+
+class BatchAnnotateProgressDialog(QDialog):
+    """Application-modal progress for a batch that owns the dataset UI."""
+
+    cancel_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super(BatchAnnotateProgressDialog, self).__init__(parent)
+        self._running = False
+        self._cancel_requested = False
+        self._finishing = False
+        self.setWindowTitle(u'Batch Annotate')
+        self.setWindowModality(Qt.ApplicationModal)
+        self.setModal(True)
+        self.setMinimumWidth(460)
+
+        title = QLabel(u'Batch annotation in progress')
+        title.setStyleSheet(
+            u'font-size: 16px; font-weight: bold; color: #263b52;')
+        self.summary_label = QLabel(u'0 of 0 images')
+        self.summary_label.setStyleSheet(u'color: #475569;')
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(True)
+        self.current_label = QLabel(u'Preparing batch…')
+        self.current_label.setWordWrap(True)
+        self.current_label.setStyleSheet(u'color: #475569;')
+        self.cancel_button = QPushButton(u'Cancel Batch')
+        self.cancel_button.clicked.connect(self.request_cancel)
+
+        button_layout = QHBoxLayout()
+        button_layout.addStretch(1)
+        button_layout.addWidget(self.cancel_button)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+        layout.addWidget(title)
+        layout.addWidget(self.summary_label)
+        layout.addWidget(self.progress_bar)
+        layout.addWidget(self.current_label)
+        layout.addLayout(button_layout)
+
+    @property
+    def running(self):
+        return self._running
+
+    @property
+    def cancellation_requested(self):
+        return self._cancel_requested
+
+    @property
+    def finishing(self):
+        return self._finishing
+
+    def begin(self, total):
+        """Reset and show the modal progress window for ``total`` images."""
+        total = max(0, int(total))
+        self._running = True
+        self._cancel_requested = False
+        self._finishing = False
+        self.progress_bar.setRange(0, max(1, total))
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat(u'%v / {}'.format(total))
+        self.summary_label.setText(u'0 of {} images'.format(total))
+        self.current_label.setText(u'Preparing batch…')
+        self.cancel_button.setText(u'Cancel Batch')
+        self.cancel_button.setEnabled(True)
+        self.show()
+        self.raise_()
+
+    def set_progress(self, completed, total, image_path, box_count):
+        total = max(0, int(total))
+        completed = max(0, min(int(completed), total))
+        self.progress_bar.setRange(0, max(1, total))
+        self.progress_bar.setValue(completed)
+        self.progress_bar.setFormat(u'%v / {}'.format(total))
+        self.summary_label.setText(
+            u'{} of {} images'.format(completed, total))
+        if self._cancel_requested:
+            return
+        filename = os.path.basename(image_path) if image_path else u''
+        if box_count < 0:
+            detail = u'{} — failed'.format(filename)
+        else:
+            detail = u'{} — {} box(es)'.format(filename, box_count)
+        self.current_label.setText(detail)
+
+    def set_status(self, text):
+        if self._cancel_requested:
+            return
+        self.current_label.setText(text)
+
+    def request_cancel(self):
+        if (not self._running or self._cancel_requested or
+                self._finishing):
+            return
+        self._cancel_requested = True
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.setText(u'Cancelling…')
+        self.current_label.setText(
+            u'Cancelling after the current image…')
+        self.cancel_requested.emit()
+
+    def mark_finishing(self):
+        """Keep the window modal while terminal handlers finalize the UI."""
+        if not self._running or self._finishing:
+            return
+        self._finishing = True
+        self.cancel_button.setEnabled(False)
+        if not self._cancel_requested:
+            self.current_label.setText(u'Finishing batch…')
+
+    def finish(self):
+        """Close only after the worker thread has actually stopped."""
+        self._running = False
+        self._finishing = False
+        self.cancel_button.setEnabled(False)
+        self.accept()
+
+    def reject(self):
+        if self._running:
+            return
+        super(BatchAnnotateProgressDialog, self).reject()
+
+    def closeEvent(self, event):
+        if self._running:
+            event.ignore()
+            return
+        super(BatchAnnotateProgressDialog, self).closeEvent(event)

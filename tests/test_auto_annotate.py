@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 from unittest import TestCase, mock
 
 from PyQt5 import sip
@@ -291,11 +292,11 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         label_path = os.path.join(self.label_dir, 'a.txt')
         self.assertEqual(self.win.canvas.proposals, [])
         self.assertFalse(hasattr(self.win, 'auto_annotate_dock'))
+        self.assertFalse(hasattr(self.win, 'auto_batch_button'))
         self.assertEqual(
             [self.win.auto_run_button.text(),
-             self.win.auto_batch_button.text(),
              self.win.auto_approve_next_button.text()],
-            ['Run Detection', 'Batch Unannotated', 'Approve + Next'])
+            ['Annotate Current Image', 'Approve & Next'])
         self.assertFalse(self.win.dirty)
         self.assertEqual(len(self.win.canvas.shapes), 2)
         self.assertEqual(self.win.canvas.shapes[0].label, 'person')
@@ -546,7 +547,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
                            return_value=[DETECTIONS[0]]), \
                 mock.patch('libs.auto_annotate._load_model',
                            return_value=None):
-            self.win.auto_batch_button.click()
+            self.win.run_configured_batch_auto_annotate()
             thread = self.win.auto_annotate_thread
             self.assertIsNotNone(thread)
             loop = QEventLoop()
@@ -584,6 +585,81 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertTrue(all(
             not shape.dashed for shape in self.win.canvas.shapes))
         self.assertEqual(self.win.file_count_label.text(), 'AI Pending 0/0')
+
+    def test_batch_progress_is_modal_until_worker_really_finishes(self):
+        second_path = os.path.join(self.image_dir, 'b.png')
+        image = QImage(100, 80, QImage.Format_RGB32)
+        image.fill(0)
+        self.assertTrue(image.save(second_path))
+        self.win.import_dir_images(self.image_dir)
+
+        inference_started = threading.Event()
+        release_inference = threading.Event()
+
+        def blocking_detection(*_args, **_kwargs):
+            inference_started.set()
+            release_inference.wait(3)
+            return [DETECTIONS[0]]
+
+        with mock.patch('labelImg.QMessageBox.question',
+                        return_value=QMessageBox.Yes), \
+                mock.patch('libs.auto_annotate.detect_objects',
+                           side_effect=blocking_detection), \
+                mock.patch('libs.auto_annotate._load_model',
+                           return_value=None):
+            self.win.run_configured_batch_auto_annotate()
+            thread = self.win.auto_annotate_thread
+            self.assertIsNotNone(thread)
+            self.assertTrue(inference_started.wait(1))
+            self.app.processEvents()
+
+            progress = self.win.batch_progress_dialog
+            self.assertTrue(progress.isVisible())
+            self.assertTrue(progress.isModal())
+            self.assertIs(QApplication.activeModalWidget(), progress)
+            self.assertEqual(progress.current_label.text(), 'a.png')
+            self.assertFalse(self.win.canvas.isEnabled())
+            progress.close()
+            progress.reject()
+            self.app.processEvents()
+            self.assertTrue(progress.isVisible())
+
+            close_event = mock.Mock()
+            with mock.patch('labelImg.QMessageBox.information') as information:
+                self.win.closeEvent(close_event)
+                information.assert_not_called()
+            close_event.ignore.assert_called_once_with()
+            self.assertTrue(self.win.auto_annotate_cancel_requested)
+            self.assertTrue(progress.cancellation_requested)
+            self.assertTrue(progress.isVisible())
+
+            loop = QEventLoop()
+            thread.finished.connect(loop.quit)
+            release_inference.set()
+            QTimer.singleShot(3000, loop.quit)
+            loop.exec_()
+            self.app.processEvents()
+
+        self.assertFalse(progress.isVisible())
+        self.assertFalse(progress.running)
+        self.assertTrue(self.win.canvas.isEnabled())
+
+    def test_batch_constructor_failure_does_not_lock_the_interface(self):
+        self.win.m_img_list = [self.image_path]
+        with mock.patch('labelImg.QMessageBox.question',
+                        return_value=QMessageBox.Yes), \
+                mock.patch('labelImg.BatchAutoAnnotateWorker',
+                           side_effect=RuntimeError('cannot create worker')):
+            self.win.run_configured_batch_auto_annotate()
+
+        self.assertIsNone(self.win.auto_annotate_thread)
+        self.assertIsNone(self.win.auto_annotate_worker)
+        self.assertFalse(self.win.batch_auto_annotate_running)
+        self.assertFalse(self.win.batch_progress_dialog.isVisible())
+        self.assertTrue(self.win.canvas.isEnabled())
+        self.assertIn(
+            'Could not start batch annotation',
+            self.win.statusBar().currentMessage())
 
     def test_switching_image_reloads_editable_pending_boxes(self):
         second_path = os.path.join(self.image_dir, 'b.png')
@@ -681,6 +757,19 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             dialog.get_params()['classes'],
             ['person', 'car', 'dog', 'bus'])
 
+    def test_batch_dialog_result_applies_settings_and_starts_batch(self):
+        self.win.m_img_list = [self.image_path]
+        dialog = self.win.auto_annotate_dialog
+        with mock.patch.object(
+                dialog, 'exec_', return_value=dialog.BATCH_RESULT), \
+                mock.patch.object(
+                    self.win, 'run_configured_batch_auto_annotate') as start:
+            self.win.show_auto_annotate_dialog()
+
+        self.assertTrue(self.win.auto_annotate_configured)
+        self.assertTrue(dialog.batch_button.isEnabled())
+        start.assert_called_once_with()
+
     def test_clicking_active_icon_requests_worker_cancellation(self):
         worker = mock.Mock()
         thread = mock.Mock()
@@ -704,6 +793,21 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             self.win.auto_annotate_cancel_requested = False
             self.win.update_auto_annotate_controls()
 
+    def test_cancel_after_worker_deletion_is_ignored_safely(self):
+        worker = mock.Mock()
+        worker.cancel.side_effect = RuntimeError(
+            'wrapped C/C++ object has been deleted')
+        self.win.auto_annotate_worker = worker
+        self.win.auto_annotate_terminal_received = False
+        try:
+            self.win.cancel_auto_annotate()
+
+            self.assertTrue(self.win.auto_annotate_terminal_received)
+            self.assertFalse(self.win.auto_annotate_cancel_requested)
+        finally:
+            self.win.auto_annotate_worker = None
+            self.win.auto_annotate_terminal_received = False
+
     def test_shutdown_requests_cancel_without_terminating_thread(self):
         worker = mock.Mock()
         thread = mock.Mock()
@@ -718,6 +822,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             self.win.auto_annotate_worker = None
             self.win.auto_annotate_thread = None
             self.win.auto_annotate_cancel_requested = False
+            self.win.auto_annotate_terminal_received = False
 
     def test_worker_is_deleted_when_single_detection_thread_finishes(self):
         with mock.patch('libs.auto_annotate.detect_objects',

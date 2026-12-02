@@ -1,6 +1,16 @@
 History
 =======
 
+1.8.6.post19
+------------
+
+* Moved ``Batch Annotate`` into the AI configuration dialog and reduced the
+  canvas-bottom workflow to ``Annotate Current Image`` and ``Approve & Next``.
+* Added an application-modal batch progress window with completed/total
+  progress, current-image status, and cooperative cancellation.
+* Kept the full annotation interface locked until the batch worker thread has
+  actually finished, including after a cancellation request.
+
 1.8.6.post18
 ------------
 
