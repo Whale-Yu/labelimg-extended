@@ -131,7 +131,7 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post13``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post14``
 instead of ``main`` once the tag has been published.
 
 The project is based on the archived `HumanSignal/labelImg

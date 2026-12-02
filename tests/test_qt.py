@@ -33,6 +33,28 @@ class TestMainWindow(TestCase):
     def test_noop(self):
         pass
 
+    def test_fractional_zoom_and_scroll_values_are_normalized_to_int(self):
+        with tempfile.TemporaryDirectory() as image_dir:
+            image_path = os.path.join(image_dir, 'zoom.png')
+            image = QImage(320, 240, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+            self.assertTrue(self.win.load_file(image_path))
+
+            self.win.set_zoom(123.6)
+            self.assertEqual(self.win.zoom_widget.value(), 124)
+
+            # A half wheel step used to pass a float into
+            # QSpinBox.setValue().
+            self.win.zoom_request(60)
+            self.assertEqual(self.win.zoom_widget.value(), 129)
+
+            # High-resolution scroll deltas exercise the same strict PyQt5
+            # type requirement on QScrollBar.setValue().
+            self.win.scroll_request(20, Qt.Vertical)
+            self.assertIsInstance(
+                self.win.scroll_bars[Qt.Vertical].value(), int)
+
     def test_label_list_geometry_updates_when_shape_moves(self):
         shape = Shape(label='target')
         for x, y in ((10, 20), (110, 20), (110, 70), (10, 70)):
