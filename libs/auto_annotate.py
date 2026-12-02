@@ -27,11 +27,14 @@ from libs.zero_shot_detector import (
     _load_model, detect_objects)
 from libs.annotation_review import mark_pending, pending_annotation_path
 
-# Initial proposal colors; the main window applies the class color when the
-# detection enters the editable canvas.
-PROPOSAL_LINE_COLOR = QColor(255, 152, 0, 220)
-# Translucent initial fill used before the main window applies class colors.
-PROPOSAL_FILL_COLOR = QColor(255, 152, 0, 60)
+# Pending AI boxes intentionally use one color independent of their class.
+# This makes provenance visible while class color remains available for every
+# human-created box in the same image.
+AI_BOX_LINE_COLOR = QColor(156, 39, 176, 230)
+AI_BOX_FILL_COLOR = QColor(156, 39, 176, 60)
+# Backwards-compatible names for code/tests that still call these proposals.
+PROPOSAL_LINE_COLOR = AI_BOX_LINE_COLOR
+PROPOSAL_FILL_COLOR = AI_BOX_FILL_COLOR
 
 
 class AutoAnnotateWorker(QObject):
@@ -146,6 +149,7 @@ class BatchAutoAnnotateWorker(QObject):
             mark_pending(annotation_path, {
                 'source': 'batch-auto-annotate',
                 'boxes': len(detections),
+                'ai_shape_indices': list(range(len(detections))),
             })
             os.replace(temporary_path, pending_annotation_path(annotation_path))
         except Exception:
@@ -251,6 +255,7 @@ def build_proposal_records(detections):
         shape.fill_color = QColor(PROPOSAL_FILL_COLOR)
         shape.paint_label = True
         shape.dashed = True
+        shape.auto_generated = True
         records.append({
             'shape': shape,
             'label': label,

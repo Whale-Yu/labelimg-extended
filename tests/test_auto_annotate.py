@@ -2,7 +2,7 @@ import os
 import tempfile
 from unittest import TestCase, mock
 
-from PyQt5.QtCore import QEventLoop, Qt, QTimer
+from PyQt5.QtCore import QEventLoop, QPointF, Qt, QTimer
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
@@ -11,10 +11,13 @@ from libs.constants import FORMAT_YOLO
 
 import libs.auto_annotate as auto_annotate
 from libs.auto_annotate import (
-    AutoAnnotateWorker, BatchAutoAnnotateWorker, build_proposal_records)
+    AI_BOX_FILL_COLOR, AI_BOX_LINE_COLOR, AutoAnnotateWorker,
+    BatchAutoAnnotateWorker, build_proposal_records)
 from libs.annotation_review import (
-    STATE_FILENAME, is_pending, load_review_state, mark_reviewed,
-    pending_annotation_path)
+    STATE_FILENAME, is_pending, load_review_state, mark_pending,
+    mark_reviewed, pending_annotation_path, pending_details)
+from libs.shape import Shape
+from libs.utils import generate_color_by_text
 from libs.zero_shot_detector import ZeroShotDetectorError
 
 
@@ -38,6 +41,7 @@ class TestBuildProposalRecords(TestCase):
         shape = person['shape']
         self.assertTrue(shape.is_closed())
         self.assertEqual(shape.dashed, True)
+        self.assertTrue(shape.auto_generated)
         self.assertEqual(shape.paint_label, True)
         self.assertIn('person', shape.label)
         self.assertIn('0.87', shape.label)
@@ -47,8 +51,11 @@ class TestBuildProposalRecords(TestCase):
             [(p.x(), p.y()) for p in points],
             [(10.0, 12.0), (60.0, 12.0), (60.0, 50.0), (10.0, 50.0)])
 
-        self.assertEqual(auto_annotate.PROPOSAL_FILL_COLOR,
-                         shape.fill_color)
+        self.assertEqual(AI_BOX_LINE_COLOR, shape.line_color)
+        self.assertEqual(AI_BOX_FILL_COLOR, shape.fill_color)
+        copied = shape.copy()
+        self.assertTrue(copied.auto_generated)
+        self.assertTrue(copied.dashed)
 
 
 class TestAutoAnnotateWorker(TestCase):
@@ -159,6 +166,20 @@ class TestBatchAutoAnnotateWorker(TestCase):
                 self.assertEqual(stream.read(), 'existing\nperson\n')
             state = load_review_state(os.path.dirname(annotation_path))
             self.assertEqual(state['pending']['sample.txt']['boxes'], 1)
+            self.assertEqual(
+                state['pending']['sample.txt']['ai_shape_indices'], [0])
+
+    def test_malformed_per_image_metadata_is_ignored(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            annotation_path = os.path.join(root_dir, 'sample.txt')
+            with open(os.path.join(root_dir, STATE_FILENAME), 'w') as stream:
+                stream.write(
+                    '{"version": 1, "pending": {"sample.txt": "bad"}}')
+            self.assertEqual(pending_details(annotation_path), {})
+            # Unexpected caller metadata is also non-fatal and normalized.
+            mark_pending(annotation_path, details='not-a-dict')
+            self.assertEqual(
+                set(pending_details(annotation_path)), {'updated_at'})
 
     def test_empty_detection_is_pending_not_confirmed_negative(self):
         with tempfile.TemporaryDirectory() as root_dir:
@@ -246,6 +267,17 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             QTimer.singleShot(3000, loop.quit)
             loop.exec_()
 
+    def _add_manual_shape(self, label='target'):
+        shape = Shape(label=label)
+        for point in ((5, 5), (20, 5), (20, 18), (5, 18)):
+            shape.add_point(QPointF(*point))
+        shape.close()
+        self.win.apply_shape_review_style(shape)
+        self.win.canvas.add_shape(shape)
+        self.win.add_label(shape)
+        self.win.set_dirty()
+        return shape
+
     def test_detection_becomes_editable_pending_then_image_is_approved(self):
         self._run_detection_and_wait()
 
@@ -257,6 +289,11 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertEqual(self.win.canvas.shapes[0].label, 'person')
         self.assertTrue(all(
             shape.dashed for shape in self.win.canvas.shapes))
+        self.assertTrue(all(
+            shape.auto_generated for shape in self.win.canvas.shapes))
+        self.assertTrue(all(
+            shape.line_color == AI_BOX_LINE_COLOR
+            for shape in self.win.canvas.shapes))
         self.assertTrue(is_pending(label_path))
         self.assertFalse(os.path.exists(label_path))
         self.assertTrue(self.panel.review_button.isEnabled())
@@ -270,18 +307,109 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         false_positive = self.win.canvas.shapes[1]
         self.win.canvas.selected_shape = false_positive
         self.win.delete_selected_shape()
+        manual_shape = self._add_manual_shape()
+        self.assertFalse(manual_shape.auto_generated)
+        self.assertFalse(manual_shape.dashed)
+        self.assertEqual(
+            manual_shape.line_color, generate_color_by_text('target'))
         self.assertTrue(self.win.dirty)
         self.win.save_file()
         with open(pending_annotation_path(label_path)) as stream:
             rows = [line for line in stream.read().splitlines() if line]
-        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows), 2)
         self.assertTrue(self.win.canvas.shapes[0].dashed)
+        self.assertFalse(self.win.canvas.shapes[1].dashed)
+        self.assertEqual(
+            pending_details(label_path)['ai_shape_indices'], [0])
+
+        # A complete reload reconstructs provenance from sidecar metadata.
+        self.assertTrue(self.win.load_file(self.image_path))
+        self.assertEqual(
+            [shape.auto_generated for shape in self.win.canvas.shapes],
+            [True, False])
+        self.assertEqual(
+            [shape.dashed for shape in self.win.canvas.shapes],
+            [True, False])
+        self.assertEqual(
+            self.win.canvas.shapes[0].line_color, AI_BOX_LINE_COLOR)
+        self.assertEqual(
+            self.win.canvas.shapes[1].line_color,
+            generate_color_by_text('target'))
 
         self.panel.review_button.click()
         self.assertFalse(is_pending(label_path))
         self.assertTrue(os.path.isfile(label_path))
-        self.assertFalse(self.win.canvas.shapes[0].dashed)
+        self.assertTrue(all(
+            not shape.auto_generated for shape in self.win.canvas.shapes))
+        self.assertTrue(all(
+            not shape.dashed for shape in self.win.canvas.shapes))
+        self.assertEqual(
+            self.win.canvas.shapes[0].line_color,
+            generate_color_by_text('person'))
         self.assertEqual(self.win.file_path, self.image_path)
+
+    def test_single_detection_preserves_disk_class_id_order(self):
+        classes_path = os.path.join(self.label_dir, 'classes.txt')
+        with open(classes_path, 'w') as stream:
+            stream.write('zebra\ntarget\n')
+        # An unannotated image does not pass through YoloReader, so this
+        # deliberately simulates stale predefined classes in memory.
+        self.win.label_hist[:] = ['wrong-order']
+
+        self._run_detection_and_wait()
+
+        with open(classes_path) as stream:
+            self.assertEqual(
+                stream.read().splitlines(),
+                ['zebra', 'target', 'person', 'dog'])
+        label_path = os.path.join(self.label_dir, 'a.txt')
+        with open(pending_annotation_path(label_path)) as stream:
+            class_ids = [
+                int(line.split()[0]) for line in stream if line.strip()
+            ]
+        self.assertEqual(class_ids, [2, 3])
+
+    def test_single_detection_refuses_unknown_existing_class_mapping(self):
+        os.remove(os.path.join(self.label_dir, 'classes.txt'))
+        with open(os.path.join(self.label_dir, 'existing.txt'), 'w') as stream:
+            stream.write('4 0.5 0.5 0.2 0.2\n')
+        self.panel.prompt_edit.setText('person')
+
+        self.win.run_auto_annotate(self.panel.get_params())
+
+        self.assertIsNone(self.win.auto_annotate_thread)
+        self.assertIn(
+            'classes.txt', self.panel.status_label.text())
+        self.assertFalse(os.path.exists(os.path.join(
+            self.label_dir, 'a.txt.labelimgx-pending')))
+
+    def test_batch_ui_lock_blocks_manual_writes_and_navigation(self):
+        original_canvas_state = self.win.canvas.isEnabled()
+        original_file_dock_state = self.win.file_dock.isEnabled()
+        original_create_state = self.win.actions.create.isEnabled()
+        self.win.batch_auto_annotate_running = True
+        self.win.set_batch_annotation_ui_locked(True)
+        try:
+            self.assertFalse(self.win.canvas.isEnabled())
+            self.assertFalse(self.win.file_dock.isEnabled())
+            self.assertFalse(self.win.actions.create.isEnabled())
+            self.assertFalse(self.win.actions.openNext.isEnabled())
+            with mock.patch.object(self.win, '_save_file') as save_file:
+                self.win.save_file()
+                save_file.assert_not_called()
+            current_path = self.win.file_path
+            self.win.open_next_image()
+            self.assertEqual(self.win.file_path, current_path)
+        finally:
+            self.win.batch_auto_annotate_running = False
+            self.win.set_batch_annotation_ui_locked(False)
+
+        self.assertEqual(
+            self.win.canvas.isEnabled(), original_canvas_state)
+        self.assertEqual(
+            self.win.file_dock.isEnabled(), original_file_dock_state)
+        self.assertEqual(
+            self.win.actions.create.isEnabled(), original_create_state)
 
     def test_empty_detection_is_editable_pending_negative_candidate(self):
         self._run_detection_and_wait([])
@@ -313,12 +441,25 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             self.assertEqual(stream.read(), original)
         self.assertTrue(is_pending(label_path))
         self.assertEqual(len(self.win.canvas.shapes), 2)
-        self.assertTrue(all(shape.dashed for shape in self.win.canvas.shapes))
+        self.assertEqual(
+            [shape.auto_generated for shape in self.win.canvas.shapes],
+            [False, True])
+        self.assertEqual(
+            [shape.dashed for shape in self.win.canvas.shapes],
+            [False, True])
+        self.assertEqual(
+            self.win.canvas.shapes[0].line_color,
+            generate_color_by_text('target'))
+        self.assertEqual(
+            self.win.canvas.shapes[1].line_color, AI_BOX_LINE_COLOR)
 
         self.panel.review_button.click()
         with open(label_path) as stream:
             self.assertEqual(len(stream.read().splitlines()), 2)
         self.assertFalse(is_pending(label_path))
+        self.assertTrue(all(
+            not shape.auto_generated and not shape.dashed
+            for shape in self.win.canvas.shapes))
 
     def test_approve_next_saves_review_and_advances(self):
         second_path = os.path.join(self.image_dir, 'b.png')
@@ -402,6 +543,35 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertEqual(len(self.win.canvas.shapes), 2)
         self.assertTrue(all(
             shape.dashed for shape in self.win.canvas.shapes))
+
+    def test_legacy_single_pending_infers_appended_ai_boxes(self):
+        label_path = os.path.join(self.label_dir, 'a.txt')
+        with open(pending_annotation_path(label_path), 'w') as stream:
+            stream.write('0 0.2 0.2 0.1 0.1\n')
+            stream.write('0 0.7 0.7 0.1 0.1\n')
+        # post16 sidecars did not yet contain per-shape indices.  Single-run
+        # detections were appended after already reviewed/manual shapes.
+        mark_pending(label_path, {
+            'source': 'single-auto-annotate',
+            'boxes': 2,
+            'detected_boxes': 1,
+        })
+
+        self.assertTrue(self.win.load_file(self.image_path))
+        self.assertEqual(
+            [shape.auto_generated for shape in self.win.canvas.shapes],
+            [False, True])
+        self.assertEqual(
+            [shape.dashed for shape in self.win.canvas.shapes],
+            [False, True])
+        self.assertEqual(
+            self.win.canvas.shapes[1].line_color, AI_BOX_LINE_COLOR)
+
+        # The next pending save upgrades the old sidecar representation.
+        self.win.set_dirty()
+        self.win.save_file()
+        self.assertEqual(
+            pending_details(label_path)['ai_shape_indices'], [1])
 
     def test_approving_clears_no_object_marker(self):
         self.win.actions.noObject.trigger()

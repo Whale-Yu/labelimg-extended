@@ -48,6 +48,9 @@ class Shape(object):
         # Unreviewed AI-assisted annotations draw dashed outlines so they
         # stay visually distinct from reviewed boxes.
         self.dashed = False
+        # Runtime provenance for pending YOLO annotations.  It is persisted in
+        # the review sidecar rather than altering the standard YOLO row.
+        self.auto_generated = False
 
         self._highlight_index = None
         self._highlight_mode = self.NEAR_VERTEX
@@ -202,6 +205,7 @@ class Shape(object):
             shape.fill_color = self.fill_color
         shape.difficult = self.difficult
         shape.dashed = self.dashed
+        shape.auto_generated = self.auto_generated
         shape.paint_label = self.paint_label
         return shape
 

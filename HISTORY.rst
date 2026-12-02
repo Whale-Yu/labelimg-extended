@@ -1,6 +1,19 @@
 History
 =======
 
+1.8.6.post17
+------------
+
+* Distinguished AI-generated boxes with persistent purple dashed styling,
+  while manual corrections retain their class colors and solid outlines.
+* Moved Auto Annotate out of the Analysis menu into a separate bottom toolbar
+  group with a dedicated AI icon.
+* Fixed strict PyQt5 crashes when fractional coordinates reached canvas
+  ``drawLine`` and ``drawRect`` overloads, and preserved fractional pan
+  deltas through the scroll signal.
+* Preserved the existing ``classes.txt`` ID order before single-image AI
+  saves, and locked manual writes/navigation while a batch worker is active.
+
 1.8.6.post16
 ------------
 

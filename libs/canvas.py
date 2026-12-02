@@ -23,7 +23,10 @@ CURSOR_GRAB = Qt.OpenHandCursor
 
 class Canvas(QWidget):
     zoomRequest = pyqtSignal(int)
-    scrollRequest = pyqtSignal(int, int)
+    # Canvas coordinates are QPointF values after zoom transforms. Keep the
+    # delta floating-point until MainWindow.scroll_request performs the final
+    # rounded QScrollBar.setValue() conversion.
+    scrollRequest = pyqtSignal(float, int)
     newShape = pyqtSignal()
     selectionChanged = pyqtSignal(bool)
     shapeMoved = pyqtSignal()
@@ -558,17 +561,25 @@ class Canvas(QWidget):
         if self.current is not None and len(self.line) == 2:
             left_top = self.line[0]
             right_bottom = self.line[1]
-            rect_width = right_bottom.x() - left_top.x()
-            rect_height = right_bottom.y() - left_top.y()
             p.setPen(self.drawing_rect_color)
             brush = QBrush(Qt.BDiagPattern)
             p.setBrush(brush)
-            p.drawRect(left_top.x(), left_top.y(), rect_width, rect_height)
+            # QPointF coordinates are floats. Passing four float arguments
+            # makes strict PyQt5 try the integer drawRect overload and raises
+            # TypeError; an explicit QRectF selects the floating-point API.
+            p.drawRect(QRectF(left_top, right_bottom).normalized())
 
         if self.drawing() and not self.prev_point.isNull() and not self.out_of_pixmap(self.prev_point):
             p.setPen(QColor(0, 0, 0))
-            p.drawLine(self.prev_point.x(), 0, self.prev_point.x(), self.pixmap.height())
-            p.drawLine(0, self.prev_point.y(), self.pixmap.width(), self.prev_point.y())
+            # The four-coordinate overload accepts integers only on strict
+            # PyQt5 builds. QLineF preserves sub-pixel cursor coordinates and
+            # unambiguously selects the floating-point overload.
+            p.drawLine(QLineF(
+                self.prev_point.x(), 0.0,
+                self.prev_point.x(), float(self.pixmap.height())))
+            p.drawLine(QLineF(
+                0.0, self.prev_point.y(),
+                float(self.pixmap.width()), self.prev_point.y()))
 
         self.setAutoFillBackground(True)
         if self.verified:

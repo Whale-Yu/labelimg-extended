@@ -79,10 +79,30 @@ def is_pending(annotation_path):
         pending_annotation_path(annotation_path)))
 
 
+def pending_details(annotation_path):
+    """Return a defensive copy of one pending annotation's metadata.
+
+    The review sidecar is optional workflow state and may have been edited by
+    hand or written by an older LabelImg Extended release.  Treat malformed
+    per-image records as absent instead of letting them break label loading.
+    """
+    if not annotation_path:
+        return {}
+    label_dir = os.path.dirname(os.path.abspath(annotation_path))
+    state = load_review_state(label_dir)
+    record = state.get('pending', {}).get(
+        _annotation_key(annotation_path), {})
+    if not isinstance(record, dict):
+        return {}
+    return dict(record)
+
+
 def mark_pending(annotation_path, details=None):
     label_dir = os.path.dirname(os.path.abspath(annotation_path))
     state = load_review_state(label_dir)
-    record = dict(details or {})
+    # Callers normally pass a dict, but workflow metadata must never be able
+    # to crash annotation saving merely because an unexpected value arrived.
+    record = dict(details) if isinstance(details, dict) else {}
     record['updated_at'] = datetime.now().astimezone().isoformat(
         timespec='seconds')
     state['pending'][_annotation_key(annotation_path)] = record

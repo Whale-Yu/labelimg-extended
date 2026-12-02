@@ -9,7 +9,9 @@ import os
 
 here = os.path.abspath(os.path.dirname(__file__))
 NAME = 'labelimg-extended'
-REQUIRES_PYTHON = '>=3.0.0'
+# Review-state timestamps use datetime.isoformat(timespec=...), introduced in
+# Python 3.6. Keep package metadata aligned with the actual runtime contract.
+REQUIRES_PYTHON = '>=3.6'
 REQUIRED_DEP = ['pyqt5', 'lxml']
 about = {}
 
@@ -120,9 +122,6 @@ setup(
         'License :: OSI Approved :: MIT License',
         'Natural Language :: English',
         'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3.3',
-        'Programming Language :: Python :: 3.4',
-        'Programming Language :: Python :: 3.5',
         'Programming Language :: Python :: 3.6',
         'Programming Language :: Python :: 3.7',
     ],

@@ -37,9 +37,10 @@ Current extensions
   from confirmed-negative empty labels and summarizes class balance, box
   geometry, image sizes, and data-quality issues.
 * Detect objects on the current image with a zero-shot model (Grounding DINO)
-  from ``Analysis > Auto Annotate`` (``Ctrl+Shift+Z``). Detections immediately
-  become editable dashed boxes: move, resize, delete or supplement them, then
-  approve the corrected image as a whole.
+  from the dedicated ``Auto Annotate`` action at the bottom of the left
+  toolbar (``Ctrl+Shift+Z``). Detections immediately become editable purple
+  dashed boxes: move, resize, delete or supplement them, then approve the
+  corrected image as a whole.
 * Batch-detect every unannotated image and persist the results as ``AI
   Pending``. A separate review sidecar keeps provisional labels out of the
   reviewed count until a human explicitly confirms each image.
@@ -65,26 +66,32 @@ explicit split information.
 Auto annotate (zero-shot detection)
 -----------------------------------
 
-``Analysis > Auto Annotate`` (``Ctrl+Shift+Z``) opens the ``Auto Annotate``
-dock. Enter the classes to search for (comma separated; prefilled with the
-known label history), pick the model and thresholds, then run detection for
-the current image. The feature ports the zero-shot pre-annotation of
+The dedicated ``Auto Annotate`` action at the bottom of the left toolbar
+(``Ctrl+Shift+Z``) opens the ``Auto Annotate`` dock. Enter the classes to
+search for (comma separated; prefilled with the known label history), pick
+the model and thresholds, then run detection for the current image. The
+feature ports the zero-shot pre-annotation of
 `VisioFirm <https://github.com/OschAI/VisioFirm>`_ and runs the same
 Grounding DINO model, but loads it through HuggingFace ``transformers`` so it
 installs with plain pip and also works on CPU.
 
 Because zero-shot detection can produce false positives and misses, detected
 boxes immediately enter the normal canvas editor in ``AI Pending`` state.
-Their outlines are dashed until review. Drag or resize inaccurate boxes,
-delete false positives, and draw missing boxes with the standard annotation
-tools. These edits are persisted in the pending file, so switching images or
-restarting the app does not discard the work.
+AI-generated boxes use a dedicated purple dashed outline. Drag or resize
+inaccurate boxes, delete false positives, and draw missing boxes with the
+standard annotation tools; manually added boxes retain their normal class
+color and solid outline. Box provenance and edits are persisted, so switching
+images or restarting the app does not discard the visual distinction or work.
+
+Before a single-image AI result is saved, an existing ``classes.txt`` is
+reloaded as the authoritative class-ID order. If non-empty YOLO labels exist
+without ``classes.txt``, auto annotation stops rather than guessing a mapping.
 
 ``Approve Image`` saves the corrected image and promotes it to a reviewed
 YOLO label; ``Approve + Next`` also opens the next image in the active filter.
 Review is intentionally image-level rather than a second per-box checkbox
-workflow. All boxes on an AI-pending image—including manually added boxes—are
-dashed until the image is approved, then become solid.
+workflow. Approval clears the AI-pending provenance and restores every box to
+its normal class color and solid outline.
 
 When AI is rerun on an already reviewed image, its last reviewed ``.txt`` is
 kept as the training-ready version while the new edit is pending. Approval
@@ -100,6 +107,10 @@ is *not* treated as a confirmed negative until a human reviews it. Use the
 ``AI Pending`` file-list filter, inspect/edit each image, then choose
 ``Approve Image`` or ``Approve + Next``. Approval atomically
 promotes the pending file to the normal YOLO ``.txt`` path.
+
+While a batch is running, canvas editing, manual saving, and image navigation
+are locked to prevent the worker and the annotator from writing the same
+pending label concurrently; cancel or finish the batch to resume editing.
 
 The optional dependencies are not installed with the base app. From any
 working directory, install the tested detector dependency set with::
@@ -157,7 +168,7 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post16``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post17``
 instead of ``main`` once the tag has been published.
 
 The project is based on the archived `HumanSignal/labelImg

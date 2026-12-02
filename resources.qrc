@@ -7,6 +7,7 @@
 <file alias="done">resources/icons/done.png</file>
 <file alias="file">resources/icons/file.png</file>
 <file alias="labels">resources/icons/labels.png</file>
+<file alias="ai-annotate.svg">resources/icons/ai-annotate.svg</file>
 <file alias="new">resources/icons/objects.png</file>
 <file alias="close">resources/icons/close.png</file>
 <file alias="fit-width">resources/icons/fit-width.png</file>

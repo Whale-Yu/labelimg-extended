@@ -245,6 +245,25 @@ class TestMainWindow(TestCase):
         self.assertIs(
             self.win.central_stack.currentWidget(), self.win.scroll_area)
 
+    def test_auto_annotate_is_a_separate_bottom_toolbar_action(self):
+        auto_annotate = self.win.actions.autoAnnotate
+        analysis_actions = [
+            action for action in self.win.menus.analysis.actions()
+            if not action.isSeparator()
+        ]
+
+        self.assertEqual(
+            analysis_actions, [self.win.actions.datasetAnalysis])
+        self.assertNotIn(auto_annotate, analysis_actions)
+        self.assertEqual(
+            auto_annotate.shortcut().toString(), 'Ctrl+Shift+Z')
+        self.assertFalse(auto_annotate.icon().isNull())
+
+        for toolbar_actions in (
+                self.win.actions.beginner, self.win.actions.advanced):
+            self.assertIs(toolbar_actions[-1], auto_annotate)
+            self.assertIsNone(toolbar_actions[-2])
+
     def test_dataset_analysis_page_runs_in_worker_thread(self):
         with tempfile.TemporaryDirectory() as root_dir:
             image_path = os.path.join(root_dir, 'sample.png')

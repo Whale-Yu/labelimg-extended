@@ -54,11 +54,12 @@ from libs.yolo_class_manager import YoloClassManager
 from libs.yolo_class_manager_panel import YoloClassManagerPanel
 from libs.dataset_analysis_page import DatasetAnalysisPage
 from libs.auto_annotate import (
-    AutoAnnotateWorker, BatchAutoAnnotateWorker, build_proposal_records)
+    AI_BOX_FILL_COLOR, AI_BOX_LINE_COLOR, AutoAnnotateWorker,
+    BatchAutoAnnotateWorker, build_proposal_records)
 from libs.auto_annotate_panel import AutoAnnotatePanel
 from libs.annotation_review import (
     PENDING_SUFFIX, is_pending, mark_pending, mark_reviewed,
-    pending_annotation_path)
+    pending_annotation_path, pending_details)
 from libs.zero_shot_detector import (
     DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD, parse_classes)
 
@@ -213,6 +214,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.auto_annotate_thread = None
         self.auto_annotate_worker = None
         self.batch_auto_annotate_running = False
+        self._batch_ui_state = None
         self.auto_annotate_panel = AutoAnnotatePanel(self)
         self.auto_annotate_dock = QDockWidget(u'Auto Annotate', self)
         self.auto_annotate_dock.setObjectName(u'auto_annotate')
@@ -424,7 +426,7 @@ class MainWindow(QMainWindow, WindowMixin):
 
         auto_annotate = action(
             u'Auto Annotate (Zero-Shot)', self.show_auto_annotate_panel,
-            'Ctrl+Shift+Z', 'new',
+            'Ctrl+Shift+Z', 'ai-annotate.svg',
             u'Detect editable boxes with the zero-shot model, correct them '
             u'on the canvas, then approve the image')
 
@@ -497,6 +499,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.actions = Struct(save=save, save_format=save_format, saveAs=save_as, open=open, close=close, resetAll=reset_all, deleteImg=delete_image,
                               lineColor=color1, create=create, delete=delete, edit=edit, copy=copy,
                               noObject=no_object,
+                              openNext=open_next_image, openPrev=open_prev_image,
                               datasetAnalysis=dataset_analysis,
                               autoAnnotate=auto_annotate,
                               createMode=create_mode, editMode=edit_mode, advancedMode=advanced_mode,
@@ -545,7 +548,7 @@ class MainWindow(QMainWindow, WindowMixin):
 
         add_actions(self.menus.file,
                     (open, open_dir, change_save_dir, open_annotation, copy_prev_bounding, self.menus.recentFiles, save, save_format, save_as, close, reset_all, delete_image, quit))
-        add_actions(self.menus.analysis, (dataset_analysis, auto_annotate))
+        add_actions(self.menus.analysis, (dataset_analysis,))
         add_actions(self.menus.help, (help_default, show_info, show_shortcut))
         add_actions(self.menus.view, (
             self.auto_saving,
@@ -567,15 +570,17 @@ class MainWindow(QMainWindow, WindowMixin):
         self.tools = self.toolbar('Tools')
         self.actions.beginner = (
             open, open_dir, change_save_dir, open_next_image, open_prev_image,
-            no_object, auto_annotate, save, save_format, None,
+            no_object, save, save_format, None,
             create, copy, delete, None,
-            zoom_in, zoom, zoom_out, fit_window, fit_width)
+            zoom_in, zoom, zoom_out, fit_window, fit_width, None,
+            auto_annotate)
 
         self.actions.advanced = (
             open, open_dir, change_save_dir, open_next_image, open_prev_image,
-            no_object, auto_annotate, save, save_format, None,
+            no_object, save, save_format, None,
             create_mode, edit_mode, None,
-            hide_all, show_all)
+            hide_all, show_all, None,
+            auto_annotate)
 
         self.statusBar().showMessage('%s started.' % __appname__)
         self.statusBar().show()
@@ -803,6 +808,53 @@ class MainWindow(QMainWindow, WindowMixin):
             return os.path.dirname(ustr(file_path))
         return None
 
+    def sync_yolo_classes_for_auto_annotate(self):
+        """Load the authoritative class-ID order before writing AI labels."""
+        label_dir = self.yolo_label_directory()
+        if not label_dir:
+            return True
+        classes_path = os.path.join(label_dir, 'classes.txt')
+        if os.path.isfile(classes_path):
+            try:
+                with codecs.open(
+                        classes_path, 'r', encoding='utf-8-sig') as stream:
+                    self.label_hist[:] = [
+                        line.rstrip('\r\n') for line in stream
+                    ]
+            except (OSError, UnicodeError) as error:
+                self.auto_annotate_panel.set_status(
+                    u'Cannot read classes.txt safely: {} / '
+                    u'无法安全读取类别文件'.format(error), 'error')
+                return False
+            return True
+
+        # Non-empty YOLO rows without classes.txt have no recoverable mapping
+        # from numeric IDs to names. Refuse to invent a new mapping and
+        # silently reinterpret the existing dataset.
+        if os.path.isdir(label_dir):
+            try:
+                label_paths = [
+                    os.path.join(label_dir, name)
+                    for name in os.listdir(label_dir)
+                    if name.lower().endswith('.txt') and
+                    name.lower() != 'classes.txt'
+                ]
+                has_mapped_rows = any(
+                    os.path.getsize(path) > 0 for path in label_paths)
+            except OSError as error:
+                self.auto_annotate_panel.set_status(
+                    u'Cannot inspect the label directory safely: {} / '
+                    u'无法安全检查标签目录'.format(error), 'error')
+                return False
+            if has_mapped_rows:
+                self.auto_annotate_panel.set_status(
+                    u'Auto annotate stopped: existing YOLO labels have no '
+                    u'classes.txt, so class IDs cannot be preserved / '
+                    u'已有 YOLO 标签但缺少 classes.txt，无法保留类别 ID',
+                    'error')
+                return False
+        return True
+
     def show_dataset_analysis_page(self, _value=False):
         if self.dirty:
             QMessageBox.information(
@@ -911,6 +963,8 @@ class MainWindow(QMainWindow, WindowMixin):
             self.auto_annotate_panel.set_status(
                 u'Enter at least one class to detect / 请输入要检测的类名',
                 'warning')
+            return
+        if not self.sync_yolo_classes_for_auto_annotate():
             return
         # Legacy overlay proposals are cleared; AI detections now become
         # ordinary editable shapes immediately.
@@ -1051,8 +1105,8 @@ class MainWindow(QMainWindow, WindowMixin):
         self.auto_annotate_panel.set_running(True)
         self.auto_annotate_panel.set_status(
             u'Starting batch: {} image(s)…'.format(len(tasks)))
-        self.class_manager_panel.setEnabled(False)
         self.batch_auto_annotate_running = True
+        self.set_batch_annotation_ui_locked(True)
         self.auto_annotate_thread = QThread(self)
         self.auto_annotate_worker = BatchAutoAnnotateWorker(
             tasks, clean_classes, class_list=batch_classes,
@@ -1138,8 +1192,55 @@ class MainWindow(QMainWindow, WindowMixin):
         self.auto_annotate_worker = None
         self.auto_annotate_thread = None
         self.auto_annotate_panel.set_running(False)
-        self.class_manager_panel.setEnabled(True)
         self.batch_auto_annotate_running = False
+        self.set_batch_annotation_ui_locked(False)
+
+    def set_batch_annotation_ui_locked(self, locked):
+        """Prevent canvas and navigation writes while a batch worker saves."""
+        if locked:
+            if self._batch_ui_state is not None:
+                return
+            widgets = (
+                self.canvas, self.tools, self.dock, self.file_dock,
+                self.class_dock)
+            actions = (
+                self.actions.open, self.actions.openNext,
+                self.actions.openPrev, self.actions.save,
+                self.actions.saveAs, self.actions.save_format,
+                self.actions.close, self.actions.resetAll,
+                self.actions.deleteImg, self.actions.create,
+                self.actions.createMode, self.actions.editMode,
+                self.actions.edit, self.actions.copy,
+                self.actions.delete, self.actions.noObject,
+                self.actions.shapeLineColor, self.actions.shapeFillColor,
+                self.actions.datasetAnalysis)
+            menus = (self.menus.file, self.menus.edit)
+            self._batch_ui_state = {
+                'widgets': [(widget, widget.isEnabled())
+                            for widget in widgets],
+                'actions': [(action, action.isEnabled())
+                            for action in actions],
+                'menus': [(menu, menu.isEnabled()) for menu in menus],
+            }
+            for widget, _enabled in self._batch_ui_state['widgets']:
+                widget.setEnabled(False)
+            for action, _enabled in self._batch_ui_state['actions']:
+                action.setEnabled(False)
+            for menu, _enabled in self._batch_ui_state['menus']:
+                menu.setEnabled(False)
+            return
+
+        state = self._batch_ui_state
+        self._batch_ui_state = None
+        if state is None:
+            return
+        for widget, enabled in state['widgets']:
+            widget.setEnabled(enabled)
+        for action, enabled in state['actions']:
+            action.setEnabled(enabled)
+        for menu, enabled in state['menus']:
+            menu.setEnabled(enabled)
+        self.update_annotation_status()
 
     def _auto_annotate_finished(self, detections):
         detections = list(detections)
@@ -1149,6 +1250,10 @@ class MainWindow(QMainWindow, WindowMixin):
             self.auto_annotate_panel.set_status(
                 u'Image changed; detection results discarded / '
                 u'已切换图片，检测结果丢弃')
+            return
+        # Inference may take long enough for another process to update the
+        # dataset. Re-read the class mapping immediately before the write.
+        if not self.sync_yolo_classes_for_auto_annotate():
             return
         records = build_proposal_records(detections)
         for record in records:
@@ -1189,15 +1294,54 @@ class MainWindow(QMainWindow, WindowMixin):
         shape = record['shape']
         label = record['label']
         shape.label = label
-        color = generate_color_by_text(label)
-        shape.line_color = color
-        shape.fill_color = color
-        shape.dashed = True
+        shape.auto_generated = True
+        self.apply_shape_review_style(shape)
         self.canvas.add_shape(shape)
         self.is_negative_image = False
         self.add_label(shape)
         if label not in self.label_hist:
             self.label_hist.append(label)
+
+    def apply_shape_review_style(self, shape):
+        """Apply provenance-aware styling to an editable canvas shape."""
+        if getattr(shape, 'auto_generated', False):
+            shape.line_color = QColor(AI_BOX_LINE_COLOR)
+            shape.fill_color = QColor(AI_BOX_FILL_COLOR)
+            shape.dashed = True
+        else:
+            color = generate_color_by_text(shape.label)
+            shape.line_color = color
+            shape.fill_color = color
+            shape.dashed = False
+
+    def ai_shape_indices(self):
+        """Return current YOLO row indices that originated from AI."""
+        return [
+            index for index, shape in enumerate(self.canvas.shapes)
+            if getattr(shape, 'auto_generated', False)
+        ]
+
+    def pending_review_details(self, annotation_path, details=None):
+        """Build sidecar metadata for the current pending canvas."""
+        record = pending_details(annotation_path)
+        if isinstance(details, dict):
+            record.update(details)
+        record['boxes'] = len(self.canvas.shapes)
+        record['ai_shape_indices'] = self.ai_shape_indices()
+        return record
+
+    def update_pending_review_details(self, annotation_path, details=None):
+        """Persist provenance without letting optional metadata crash the UI."""
+        try:
+            mark_pending(
+                annotation_path,
+                self.pending_review_details(annotation_path, details))
+        except (OSError, TypeError, ValueError) as error:
+            self.auto_annotate_panel.set_status(
+                u'Could not save AI box provenance: {}'.format(error),
+                'error')
+            return False
+        return True
 
     def save_current_as_ai_pending(self, details=None):
         """Persist the editable canvas outside the training-ready .txt path."""
@@ -1207,14 +1351,10 @@ class MainWindow(QMainWindow, WindowMixin):
         pending_path = pending_annotation_path(annotation_path)
         if not self.save_labels(pending_path):
             return False
-        try:
-            mark_pending(annotation_path, details)
-        except OSError as error:
-            self.auto_annotate_panel.set_status(
-                u'Could not enter AI review state: {}'.format(error), 'error')
+        if not self.update_pending_review_details(annotation_path, details):
             return False
         for shape in self.canvas.shapes:
-            shape.dashed = True
+            self.apply_shape_review_style(shape)
         self.is_negative_image = self.no_shapes()
         self.canvas.set_no_object_status(False)
         self.refresh_file_item_annotation(self.file_path)
@@ -1457,7 +1597,8 @@ class MainWindow(QMainWindow, WindowMixin):
                 u'待审核标签不存在，未更改审核状态', 'error')
             return False
         for shape in self.canvas.shapes:
-            shape.dashed = False
+            shape.auto_generated = False
+            self.apply_shape_review_style(shape)
         self.canvas.update()
         self.refresh_file_item_annotation(self.file_path)
         self.update_annotation_status()
@@ -1665,7 +1806,7 @@ class MainWindow(QMainWindow, WindowMixin):
         text = self.label_dialog.pop_up(shape.label)
         if text is not None:
             shape.label = text
-            shape.line_color = generate_color_by_text(text)
+            self.apply_shape_review_style(shape)
             self.update_label_item(shape)
             item.setBackground(generate_color_by_text(text))
             self.canvas.update()
@@ -1674,6 +1815,9 @@ class MainWindow(QMainWindow, WindowMixin):
 
     # Tzutalin 20160906 : Add file list and dock to move faster
     def file_item_double_clicked(self, item=None):
+        if self.batch_auto_annotate_running:
+            self.status(u'Cancel the batch before changing images')
+            return
         self.cur_img_idx = self.m_img_list.index(ustr(item.text()))
         filename = self.m_img_list[self.cur_img_idx]
         if filename:
@@ -1926,9 +2070,8 @@ class MainWindow(QMainWindow, WindowMixin):
             self.prev_label_text = text
             generate_color = generate_color_by_text(text)
             shape = self.canvas.set_last_label(text, generate_color, generate_color)
-            annotation_path = self.yolo_annotation_path()
-            if annotation_path and is_pending(annotation_path):
-                shape.dashed = True
+            shape.auto_generated = False
+            self.apply_shape_review_style(shape)
             if self.is_negative_image:
                 self.clear_no_object_marker(remove_file=True)
             self.add_label(shape)
@@ -2344,6 +2487,9 @@ class MainWindow(QMainWindow, WindowMixin):
     def open_prev_image(self, _value=False):
         if self.analysis_mode:
             return
+        if self.batch_auto_annotate_running:
+            self.status(u'Cancel the batch before changing images')
+            return
         # Proceeding prev image without dialog if having any label
         if self.auto_saving.isChecked():
             if self.default_save_dir is not None:
@@ -2372,6 +2518,9 @@ class MainWindow(QMainWindow, WindowMixin):
 
     def open_next_image(self, _value=False):
         if self.analysis_mode:
+            return
+        if self.batch_auto_annotate_running:
+            self.status(u'Cancel the batch before changing images')
             return
         # Proceeding prev image without dialog if having any label
         if self.auto_saving.isChecked():
@@ -2422,6 +2571,9 @@ class MainWindow(QMainWindow, WindowMixin):
             self.load_file(filename)
 
     def save_file(self, _value=False):
+        if self.batch_auto_annotate_running:
+            self.status(u'Cancel the batch before saving manual edits')
+            return
         if self.default_save_dir is not None and len(ustr(self.default_save_dir)):
             if self.file_path:
                 image_file_name = os.path.basename(self.file_path)
@@ -2459,12 +2611,18 @@ class MainWindow(QMainWindow, WindowMixin):
         return ''
 
     def _save_file(self, annotation_file_path):
+        pending_final_path = None
         if (annotation_file_path and
                 self.label_file_format == LabelFileFormat.YOLO):
             final_path = self.yolo_annotation_path()
             if final_path and is_pending(final_path):
+                pending_final_path = final_path
                 annotation_file_path = pending_annotation_path(final_path)
         if annotation_file_path and self.save_labels(annotation_file_path):
+            if (pending_final_path is not None and
+                    not self.update_pending_review_details(
+                        pending_final_path)):
+                return
             if self.label_file_format == LabelFileFormat.YOLO:
                 self.is_negative_image = self.no_shapes()
                 self.update_annotation_status()
@@ -2606,8 +2764,36 @@ class MainWindow(QMainWindow, WindowMixin):
         self.is_negative_image = len(shapes) == 0 and os.path.getsize(txt_path) == 0
         self.load_labels(shapes)
         if txt_path.endswith(PENDING_SUFFIX):
-            for shape in self.canvas.shapes:
-                shape.dashed = True
+            annotation_path = txt_path[:-len(PENDING_SUFFIX)]
+            details = pending_details(annotation_path)
+            raw_indices = details.get('ai_shape_indices')
+            if isinstance(raw_indices, (list, tuple)):
+                ai_indices = {
+                    index for index in raw_indices
+                    if (isinstance(index, int) and
+                        not isinstance(index, bool) and
+                        0 <= index < len(self.canvas.shapes))
+                }
+            else:
+                # Older single-image sidecars recorded only how many newly
+                # detected boxes were appended after existing reviewed boxes.
+                detected_boxes = details.get('detected_boxes')
+                if (details.get('source') == 'single-auto-annotate' and
+                        isinstance(detected_boxes, int) and
+                        not isinstance(detected_boxes, bool)):
+                    detected_boxes = max(
+                        0, min(detected_boxes, len(self.canvas.shapes)))
+                    ai_indices = set(range(
+                        len(self.canvas.shapes) - detected_boxes,
+                        len(self.canvas.shapes)))
+                else:
+                    # Legacy batch/missing/corrupt metadata cannot identify
+                    # individual origins. Preserve the old, safe behavior by
+                    # treating every pending row as AI until it is reviewed.
+                    ai_indices = set(range(len(self.canvas.shapes)))
+            for index, shape in enumerate(self.canvas.shapes):
+                shape.auto_generated = index in ai_indices
+                self.apply_shape_review_style(shape)
             self.canvas.update()
         self.canvas.verified = t_yolo_parse_reader.verified
         self.update_annotation_status()
