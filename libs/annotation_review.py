@@ -130,3 +130,31 @@ def mark_reviewed(annotation_path):
             # is_pending() deliberately follows the actual pending file.
             pass
     return True
+
+
+def remove_pending_record(annotation_path):
+    """Forget one annotation's review metadata without touching labels.
+
+    The review JSON is shared by every image in a label directory, so image
+    deletion must remove only the matching entry.  When the final entry is
+    removed, the now-empty sidecar is deleted as well.
+    """
+    if not annotation_path:
+        return False
+    label_dir = os.path.dirname(os.path.abspath(annotation_path))
+    state_path = _state_path(label_dir)
+    if not os.path.isfile(state_path):
+        return False
+    state = load_review_state(label_dir)
+    key = _annotation_key(annotation_path)
+    if key not in state['pending']:
+        return False
+    del state['pending'][key]
+    if state['pending']:
+        save_review_state(label_dir, state)
+    else:
+        try:
+            os.remove(state_path)
+        except FileNotFoundError:
+            pass
+    return True

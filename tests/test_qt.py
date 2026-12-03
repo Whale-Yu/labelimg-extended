@@ -5,9 +5,12 @@ from unittest import TestCase, mock
 
 from PyQt5.QtCore import QEventLoop, QPointF, QTimer, Qt
 from PyQt5.QtGui import QImage
-from PyQt5.QtWidgets import QDialog, QHeaderView, QToolButton
+from PyQt5.QtWidgets import QDialog, QHeaderView, QMessageBox, QToolButton
 
 from labelImg import get_main_app
+from libs.annotation_review import (
+    load_review_state, mark_pending, pending_annotation_path,
+    pending_details)
 from libs.constants import FORMAT_YOLO
 from libs.shape import Shape
 
@@ -128,6 +131,282 @@ class TestMainWindow(TestCase):
             self.assertFalse(action.isChecked())
             self.assertFalse(self.win.canvas.no_object_status)
             self.assertIn('Unlabeled', self.win.annotation_status_label.text())
+            self.win.set_clean()
+
+    def test_delete_image_action_is_below_delete_rectbox(self):
+        toolbar_actions = [
+            button.defaultAction()
+            for button in self.win.tools.findChildren(QToolButton)
+            if button.defaultAction() is not None
+        ]
+        delete_box_index = toolbar_actions.index(self.win.actions.delete)
+        self.assertIs(
+            toolbar_actions[delete_box_index + 1],
+            self.win.actions.deleteImg)
+        self.assertEqual(self.win.actions.deleteImg.text(), 'Delete Image')
+        self.assertEqual(
+            self.win.actions.deleteImg.shortcut().toString(),
+            'Ctrl+Shift+D')
+        self.assertIn(
+            'associated label files',
+            self.win.actions.deleteImg.toolTip())
+        self.assertFalse(self.win.actions.deleteImg.isEnabled())
+
+        with tempfile.TemporaryDirectory() as root_dir:
+            image_path = os.path.join(root_dir, 'sample.png')
+            label_path = os.path.join(root_dir, 'sample.txt')
+            image = QImage(32, 24, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+            with open(label_path, 'w'):
+                pass
+
+            self.win.set_format(FORMAT_YOLO)
+            self.assertTrue(self.win.load_file(image_path))
+            self.assertTrue(self.win.actions.deleteImg.isEnabled())
+            dialog, checkbox = self.win.build_delete_image_confirmation(
+                image_path,
+                self.win.associated_annotation_paths(image_path))
+            self.assertTrue(checkbox.isChecked())
+            self.assertTrue(checkbox.isEnabled())
+            self.assertIn('cannot be undone', dialog.informativeText())
+            dialog.deleteLater()
+            self.win.set_clean()
+
+    def test_delete_image_cancel_keeps_image_label_and_ui(self):
+        with tempfile.TemporaryDirectory() as image_dir, \
+                tempfile.TemporaryDirectory() as label_dir:
+            image_path = os.path.join(image_dir, 'a.png')
+            label_path = os.path.join(label_dir, 'a.txt')
+            image = QImage(32, 24, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+            with open(label_path, 'w') as stream:
+                stream.write('0 0.5 0.5 0.5 0.5\n')
+
+            self.win.default_save_dir = label_dir
+            self.win.set_format(FORMAT_YOLO)
+            self.win.import_dir_images(image_dir)
+
+            with mock.patch.object(
+                    self.win, 'confirm_delete_image',
+                    return_value=(False, True)) as confirm:
+                self.assertFalse(self.win.delete_image())
+
+            confirm.assert_called_once()
+            self.assertTrue(os.path.isfile(image_path))
+            self.assertTrue(os.path.isfile(label_path))
+            self.assertEqual(self.win.file_path, image_path)
+            self.assertEqual(self.win.file_list_widget.count(), 1)
+            self.win.set_clean()
+
+    def test_delete_image_removes_yolo_pending_state_and_selects_next(self):
+        with tempfile.TemporaryDirectory() as image_dir, \
+                tempfile.TemporaryDirectory() as label_dir:
+            first_image = os.path.join(image_dir, 'a.png')
+            second_image = os.path.join(image_dir, 'b.png')
+            for image_path in (first_image, second_image):
+                image = QImage(32, 24, QImage.Format_RGB32)
+                image.fill(0)
+                self.assertTrue(image.save(image_path))
+
+            classes_path = os.path.join(label_dir, 'classes.txt')
+            first_label = os.path.join(label_dir, 'a.txt')
+            second_label = os.path.join(label_dir, 'b.txt')
+            with open(classes_path, 'w') as stream:
+                stream.write('target\n')
+            with open(first_label, 'w') as stream:
+                stream.write('0 0.5 0.5 0.5 0.5\n')
+            with open(pending_annotation_path(first_label), 'w') as stream:
+                stream.write('0 0.5 0.5 0.4 0.4\n')
+            with open(pending_annotation_path(second_label), 'w') as stream:
+                stream.write('0 0.5 0.5 0.3 0.3\n')
+            mark_pending(first_label, {'boxes': 1})
+            mark_pending(second_label, {'boxes': 1})
+
+            self.win.default_save_dir = label_dir
+            self.win.set_format(FORMAT_YOLO)
+            self.win.import_dir_images(image_dir)
+            self.assertEqual(self.win.file_path, first_image)
+
+            with mock.patch.object(
+                    self.win, 'confirm_delete_image',
+                    return_value=(True, True)):
+                self.assertTrue(self.win.delete_image())
+
+            self.assertFalse(os.path.exists(first_image))
+            self.assertFalse(os.path.exists(first_label))
+            self.assertFalse(os.path.exists(
+                pending_annotation_path(first_label)))
+            self.assertTrue(os.path.isfile(classes_path))
+            self.assertEqual(pending_details(first_label), {})
+            self.assertEqual(pending_details(second_label)['boxes'], 1)
+            self.assertEqual(
+                set(load_review_state(label_dir)['pending']), {'b.txt'})
+            self.assertEqual(self.win.m_img_list, [second_image])
+            self.assertEqual(self.win.file_path, second_image)
+            self.assertEqual(self.win.file_list_widget.count(), 1)
+            self.assertEqual(self.win.file_count_label.text(), 'All 1/1')
+            self.win.set_clean()
+
+    def test_delete_image_failure_keeps_label_and_list(self):
+        with tempfile.TemporaryDirectory() as image_dir, \
+                tempfile.TemporaryDirectory() as label_dir:
+            image_path = os.path.join(image_dir, 'a.png')
+            label_path = os.path.join(label_dir, 'a.txt')
+            image = QImage(32, 24, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+            with open(label_path, 'w') as stream:
+                stream.write('0 0.5 0.5 0.5 0.5\n')
+
+            self.win.default_save_dir = label_dir
+            self.win.set_format(FORMAT_YOLO)
+            self.win.import_dir_images(image_dir)
+            with mock.patch.object(
+                    self.win, 'confirm_delete_image',
+                    return_value=(True, True)), \
+                    mock.patch('labelImg.os.remove',
+                               side_effect=OSError('access denied')), \
+                    mock.patch.object(QMessageBox, 'critical') as critical:
+                self.assertFalse(self.win.delete_image())
+
+            critical.assert_called_once()
+            self.assertTrue(os.path.isfile(image_path))
+            self.assertTrue(os.path.isfile(label_path))
+            self.assertEqual(self.win.file_path, image_path)
+            self.assertEqual(self.win.file_list_widget.count(), 1)
+            self.win.set_clean()
+
+    def test_delete_only_image_can_keep_label_and_clears_canvas(self):
+        with tempfile.TemporaryDirectory() as image_dir, \
+                tempfile.TemporaryDirectory() as label_dir:
+            image_path = os.path.join(image_dir, 'only.png')
+            label_path = os.path.join(label_dir, 'only.txt')
+            image = QImage(32, 24, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+            with open(label_path, 'w'):
+                pass
+
+            self.win.default_save_dir = label_dir
+            self.win.set_format(FORMAT_YOLO)
+            self.win.import_dir_images(image_dir)
+            with mock.patch.object(
+                    self.win, 'confirm_delete_image',
+                    return_value=(True, False)):
+                self.assertTrue(self.win.delete_image())
+
+            self.assertFalse(os.path.exists(image_path))
+            self.assertTrue(os.path.isfile(label_path))
+            self.assertIsNone(self.win.file_path)
+            self.assertEqual(self.win.m_img_list, [])
+            self.assertEqual(self.win.file_list_widget.count(), 0)
+            self.assertEqual(self.win.file_count_label.text(), 'All 0/0')
+            self.assertFalse(self.win.canvas.isEnabled())
+            self.assertFalse(self.win.actions.deleteImg.isEnabled())
+            self.win.set_clean()
+
+    def test_label_delete_failure_still_removes_image_and_warns(self):
+        with tempfile.TemporaryDirectory() as image_dir, \
+                tempfile.TemporaryDirectory() as label_dir:
+            image_path = os.path.join(image_dir, 'a.png')
+            label_path = os.path.join(label_dir, 'a.txt')
+            image = QImage(32, 24, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+            with open(label_path, 'w'):
+                pass
+
+            self.win.default_save_dir = label_dir
+            self.win.set_format(FORMAT_YOLO)
+            self.win.import_dir_images(image_dir)
+            real_remove = os.remove
+
+            def remove_with_label_failure(path):
+                if os.path.normcase(path) == os.path.normcase(label_path):
+                    raise OSError('label locked')
+                return real_remove(path)
+
+            with mock.patch.object(
+                    self.win, 'confirm_delete_image',
+                    return_value=(True, True)), \
+                    mock.patch('labelImg.os.remove',
+                               side_effect=remove_with_label_failure), \
+                    mock.patch.object(QMessageBox, 'warning') as warning:
+                self.assertTrue(self.win.delete_image())
+
+            warning.assert_called_once()
+            self.assertFalse(os.path.exists(image_path))
+            self.assertTrue(os.path.isfile(label_path))
+            self.assertIsNone(self.win.file_path)
+            self.assertEqual(self.win.file_list_widget.count(), 0)
+            self.win.set_clean()
+
+    def test_pending_delete_failure_preserves_review_metadata(self):
+        with tempfile.TemporaryDirectory() as image_dir, \
+                tempfile.TemporaryDirectory() as label_dir:
+            image_path = os.path.join(image_dir, 'a.png')
+            label_path = os.path.join(label_dir, 'a.txt')
+            pending_path = pending_annotation_path(label_path)
+            image = QImage(32, 24, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+            with open(pending_path, 'w') as stream:
+                stream.write('0 0.5 0.5 0.5 0.5\n')
+            mark_pending(label_path, {'boxes': 1})
+
+            self.win.default_save_dir = label_dir
+            self.win.set_format(FORMAT_YOLO)
+            self.win.import_dir_images(image_dir)
+            real_remove = os.remove
+
+            def remove_with_pending_failure(path):
+                if os.path.normcase(path) == os.path.normcase(pending_path):
+                    raise OSError('pending label locked')
+                return real_remove(path)
+
+            with mock.patch.object(
+                    self.win, 'confirm_delete_image',
+                    return_value=(True, True)), \
+                    mock.patch('labelImg.os.remove',
+                               side_effect=remove_with_pending_failure), \
+                    mock.patch.object(QMessageBox, 'warning') as warning:
+                self.assertTrue(self.win.delete_image())
+
+            warning.assert_called_once()
+            self.assertFalse(os.path.exists(image_path))
+            self.assertTrue(os.path.isfile(pending_path))
+            self.assertEqual(pending_details(label_path)['boxes'], 1)
+            self.win.set_clean()
+
+    def test_shared_label_path_disables_synchronized_deletion(self):
+        with tempfile.TemporaryDirectory() as image_dir, \
+                tempfile.TemporaryDirectory() as label_dir:
+            png_path = os.path.join(image_dir, 'same.png')
+            jpg_path = os.path.join(image_dir, 'same.jpg')
+            image = QImage(32, 24, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(png_path))
+            self.assertTrue(image.save(jpg_path))
+            label_path = os.path.join(label_dir, 'same.txt')
+            with open(label_path, 'w'):
+                pass
+
+            self.win.default_save_dir = label_dir
+            self.win.set_format(FORMAT_YOLO)
+            self.win.import_dir_images(image_dir)
+            shared = self.win.images_sharing_annotation_path(
+                self.win.file_path)
+            self.assertEqual(len(shared), 1)
+            dialog, checkbox = self.win.build_delete_image_confirmation(
+                self.win.file_path,
+                self.win.associated_annotation_paths(self.win.file_path),
+                shared)
+            self.assertFalse(checkbox.isChecked())
+            self.assertFalse(checkbox.isEnabled())
+            self.assertIn('shared', dialog.informativeText().lower())
+            dialog.deleteLater()
             self.win.set_clean()
 
     def test_file_list_annotation_summary_filter_and_navigation(self):

@@ -95,6 +95,11 @@ On Windows, labelimgx automatically uses Transformers' built-in PyTorch
 attention implementation when the optional MSVC compiler is unavailable, so
 the first AI run does not emit harmless custom-kernel build warnings.
 
+``Delete Image`` is available below ``Delete RectBox`` in the left toolbar
+(``Ctrl+Shift+D``). A confirmation dialog selects synchronized deletion of the
+active-format label file by default. For YOLO, this includes an AI Pending
+label and its per-image review record, but never the shared ``classes.txt``.
+
 Because zero-shot detection can produce false positives and misses, detected
 boxes immediately enter the normal canvas editor in ``AI Pending`` state.
 AI-generated boxes use a dedicated purple dashed outline. Drag or resize
@@ -189,7 +194,7 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post20``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post21``
 instead of ``main`` once the tag has been published.
 
 The project is based on the archived `HumanSignal/labelImg

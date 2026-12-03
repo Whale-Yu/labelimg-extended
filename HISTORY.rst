@@ -1,6 +1,18 @@
 History
 =======
 
+1.8.6.post21
+------------
+
+* Added ``Delete Image`` directly below ``Delete RectBox`` in the left
+  toolbar while retaining the existing File-menu action and shortcut.
+* Added a destructive confirmation dialog whose label-file option is enabled
+  by default. YOLO deletion also clears AI Pending files and only the current
+  image's review metadata; shared ``classes.txt`` is never removed.
+* Reworked deletion navigation and error handling so cancellation is
+  side-effect free, image deletion failures preserve labels, and the nearest
+  visible image is selected after a successful deletion.
+
 1.8.6.post20
 ------------
 

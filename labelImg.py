@@ -60,7 +60,7 @@ from libs.auto_annotate_panel import (
     AutoAnnotateConfigDialog, BatchAnnotateProgressDialog)
 from libs.annotation_review import (
     PENDING_SUFFIX, is_pending, mark_pending, mark_reviewed,
-    pending_annotation_path, pending_details)
+    pending_annotation_path, pending_details, remove_pending_record)
 from libs.zero_shot_detector import (
     DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD, parse_classes)
 
@@ -404,7 +404,9 @@ class MainWindow(QMainWindow, WindowMixin):
 
         close = action(get_str('closeCur'), self.close_file, 'Ctrl+W', 'close', get_str('closeCurDetail'))
 
-        delete_image = action(get_str('deleteImg'), self.delete_image, 'Ctrl+Shift+D', 'close', get_str('deleteImgDetail'))
+        delete_image = action(
+            get_str('deleteImg'), self.delete_image, 'Ctrl+Shift+D', 'close',
+            get_str('deleteImgDetail'), enabled=False)
 
         reset_all = action(get_str('resetAll'), self.reset_all, None, 'resetall', get_str('resetAllDetail'))
 
@@ -537,7 +539,8 @@ class MainWindow(QMainWindow, WindowMixin):
                               advancedContext=(create_mode, edit_mode, edit, copy,
                                                delete, shape_line_color, shape_fill_color),
                               onLoadActive=(
-                                  close, create, create_mode, edit_mode),
+                                  close, delete_image, create,
+                                  create_mode, edit_mode),
                               onShapesPresent=(save_as, hide_all, show_all))
         self.update_annotation_status()
 
@@ -592,14 +595,14 @@ class MainWindow(QMainWindow, WindowMixin):
         self.actions.beginner = (
             open, open_dir, change_save_dir, open_next_image, open_prev_image,
             no_object, save, save_format, None,
-            create, copy, delete, None,
+            create, copy, delete, delete_image, None,
             zoom_in, zoom, zoom_out, fit_window, fit_width, None,
             auto_annotate)
 
         self.actions.advanced = (
             open, open_dir, change_save_dir, open_next_image, open_prev_image,
             no_object, save, save_format, None,
-            create_mode, edit_mode, None,
+            create_mode, edit_mode, delete_image, None,
             hide_all, show_all, None,
             auto_annotate)
 
@@ -2874,15 +2877,216 @@ class MainWindow(QMainWindow, WindowMixin):
         self.canvas.setEnabled(False)
         self.actions.saveAs.setEnabled(False)
 
+    def associated_annotation_paths(self, image_path):
+        """Return label files controlled by Delete Image for one image."""
+        annotation_path = self.annotation_path_for_image(image_path)
+        if not annotation_path:
+            return []
+        paths = [annotation_path]
+        if self.label_file_format == LabelFileFormat.YOLO:
+            paths.append(pending_annotation_path(annotation_path))
+        return paths
+
+    def images_sharing_annotation_path(self, image_path):
+        """Return other loaded images mapped to this image's label path."""
+        annotation_path = self.annotation_path_for_image(image_path)
+        if not annotation_path:
+            return []
+        normalized_path = os.path.normcase(os.path.abspath(annotation_path))
+        normalized_image = os.path.normcase(os.path.abspath(image_path))
+        shared_images = []
+        for other_image in self.m_img_list:
+            other_image = ustr(other_image)
+            if os.path.normcase(os.path.abspath(other_image)) == \
+                    normalized_image:
+                continue
+            other_annotation = self.annotation_path_for_image(other_image)
+            if (other_annotation and
+                    os.path.normcase(os.path.abspath(other_annotation)) ==
+                    normalized_path):
+                shared_images.append(other_image)
+        return shared_images
+
+    def build_delete_image_confirmation(
+            self, image_path, label_paths, shared_images=None):
+        """Build the destructive confirmation with label deletion enabled."""
+        shared_images = list(shared_images or [])
+        existing_labels = [
+            path for path in label_paths if os.path.isfile(path)]
+        message = QMessageBox(self)
+        message.setIcon(QMessageBox.Warning)
+        message.setWindowTitle(u'Delete Image')
+        message.setText(u'Permanently delete this image?')
+
+        details = [u'Image: {}'.format(image_path)]
+        if existing_labels:
+            details.append(
+                u'Associated label file(s):\n{}'.format(
+                    u'\n'.join(existing_labels)))
+        else:
+            details.append(u'No associated label file currently exists.')
+        if self.dirty:
+            details.append(u'Unsaved box edits will also be discarded.')
+        if shared_images:
+            details.append(
+                u'The shared label path is also used by {} other image(s), '
+                u'so label deletion is disabled to prevent data loss.'.format(
+                    len(shared_images)))
+        details.append(u'This action cannot be undone.')
+        message.setInformativeText(u'\n\n'.join(details))
+
+        delete_labels = QCheckBox(
+            u'Also delete associated label files', message)
+        delete_labels.setChecked(not shared_images)
+        delete_labels.setEnabled(not shared_images)
+        if hasattr(message, 'setCheckBox'):
+            message.setCheckBox(delete_labels)
+        else:
+            layout = message.layout()
+            layout.addWidget(
+                delete_labels, layout.rowCount(), 0, 1,
+                layout.columnCount())
+
+        message.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        message.setDefaultButton(QMessageBox.Cancel)
+        delete_button = message.button(QMessageBox.Yes)
+        if delete_button is not None:
+            delete_button.setText(u'Delete')
+        return message, delete_labels
+
+    def confirm_delete_image(self, image_path, label_paths, shared_images=None):
+        """Return ``(confirmed, delete_labels)`` for the current image."""
+        message, delete_labels = self.build_delete_image_confirmation(
+            image_path, label_paths, shared_images)
+        confirmed = message.exec_() == QMessageBox.Yes
+        return confirmed, bool(
+            delete_labels.isEnabled() and delete_labels.isChecked())
+
+    def remove_deleted_image_from_ui(self, image_path, original_index):
+        """Remove one deleted image and select its nearest visible neighbor."""
+        if image_path in self.recent_files:
+            self.recent_files.remove(image_path)
+
+        if image_path in self.m_img_list:
+            actual_index = self.m_img_list.index(image_path)
+            self.m_img_list.pop(actual_index)
+            if actual_index < self.file_list_widget.count():
+                self.file_list_widget.takeItem(actual_index)
+            original_index = actual_index
+
+        self.img_count = len(self.m_img_list)
+        self.reset_state()
+        self.set_clean()
+        self.toggle_actions(False)
+        self.canvas.setEnabled(False)
+        self.actions.saveAs.setEnabled(False)
+        self.refresh_file_list_annotations()
+
+        visible_indices = self.visible_image_indices()
+        if visible_indices:
+            following = [
+                index for index in visible_indices if index >= original_index]
+            target_index = following[0] if following else visible_indices[-1]
+            self.cur_img_idx = target_index
+            self.load_file(self.m_img_list[target_index])
+        else:
+            self.cur_img_idx = 0
+            self.update_file_list_summary()
+            self.setWindowTitle(__appname__)
+
+        self.refresh_yolo_class_panel()
+        if hasattr(self, 'analysis_page'):
+            label_dir = (ustr(self.default_save_dir)
+                         if self.default_save_dir is not None and
+                         len(ustr(self.default_save_dir)) else None)
+            self.analysis_page.set_context(
+                self.m_img_list, label_dir, self.label_hist,
+                auto_start=False)
+
     def delete_image(self):
-        delete_path = self.file_path
-        if delete_path is not None:
-            self.open_next_image()
-            self.cur_img_idx -= 1
-            self.img_count -= 1
+        """Permanently delete the current image and optional label files."""
+        if self.analysis_mode:
+            QMessageBox.information(
+                self, u'Delete Image',
+                u'Return to the annotation page before deleting an image.')
+            return False
+        if self.auto_annotate_job_running():
+            self.set_auto_annotate_status(
+                u'Cancel AI annotation before deleting an image.', 'warning')
+            return False
+        analysis_thread = getattr(
+            getattr(self, 'analysis_page', None), 'thread', None)
+        if analysis_thread is not None and analysis_thread.isRunning():
+            QMessageBox.information(
+                self, u'Delete Image',
+                u'Wait for Dataset Analysis to finish before deleting an '
+                u'image.')
+            return False
+
+        delete_path = ustr(self.file_path) if self.file_path else None
+        if not delete_path:
+            return False
+        label_paths = self.associated_annotation_paths(delete_path)
+        shared_images = self.images_sharing_annotation_path(delete_path)
+        confirmed, delete_labels = self.confirm_delete_image(
+            delete_path, label_paths, shared_images)
+        if not confirmed:
+            return False
+        # A test double or alternate dialog must not be able to bypass the
+        # shared-label safety rule.
+        delete_labels = bool(delete_labels and not shared_images)
+        original_index = self.m_img_list.index(delete_path) \
+            if delete_path in self.m_img_list else 0
+
+        try:
             if os.path.exists(delete_path):
                 os.remove(delete_path)
-            self.import_dir_images(self.last_open_dir)
+        except OSError as error:
+            QMessageBox.critical(
+                self, u'Delete Image',
+                u'Could not delete the image:\n{}\n\n{}'.format(
+                    delete_path, error))
+            return False
+
+        deleted_labels = []
+        label_failures = []
+        if delete_labels:
+            for label_path in label_paths:
+                if not os.path.exists(label_path):
+                    continue
+                try:
+                    os.remove(label_path)
+                    deleted_labels.append(label_path)
+                except OSError as error:
+                    label_failures.append(
+                        u'{} ({})'.format(label_path, error))
+            if self.label_file_format == LabelFileFormat.YOLO:
+                annotation_path = self.annotation_path_for_image(delete_path)
+                pending_path = pending_annotation_path(annotation_path)
+                # Keep provenance when a locked pending label could not be
+                # removed; the remaining file is still the source of truth.
+                if not os.path.exists(pending_path):
+                    try:
+                        remove_pending_record(annotation_path)
+                    except OSError as error:
+                        label_failures.append(
+                            u'Review metadata for {} ({})'.format(
+                                annotation_path, error))
+
+        self.remove_deleted_image_from_ui(delete_path, original_index)
+        if label_failures:
+            QMessageBox.warning(
+                self, u'Delete Image',
+                u'The image was deleted, but some label data could not be '
+                u'deleted:\n\n{}'.format(u'\n'.join(label_failures)))
+            self.status(u'Image deleted; some label files were kept', 10000)
+        elif delete_labels:
+            self.status(
+                u'Deleted image and {} label file(s)'.format(
+                    len(deleted_labels)), 10000)
+        else:
+            self.status(u'Deleted image; label files were kept', 10000)
+        return True
 
     def reset_all(self):
         self.settings.reset()

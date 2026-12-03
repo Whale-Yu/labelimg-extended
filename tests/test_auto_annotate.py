@@ -17,7 +17,8 @@ from libs.auto_annotate import (
     BatchAutoAnnotateWorker, build_proposal_records)
 from libs.annotation_review import (
     STATE_FILENAME, is_pending, load_review_state, mark_pending,
-    mark_reviewed, pending_annotation_path, pending_details)
+    mark_reviewed, pending_annotation_path, pending_details,
+    remove_pending_record)
 from libs.shape import Shape
 from libs.utils import generate_color_by_text
 from libs.zero_shot_detector import ZeroShotDetectorError
@@ -122,6 +123,18 @@ class TestAutoAnnotateWorker(TestCase):
 
 
 class TestBatchAutoAnnotateWorker(TestCase):
+
+    def test_remove_last_pending_record_removes_empty_sidecar(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            annotation_path = os.path.join(root_dir, 'sample.txt')
+            mark_pending(annotation_path, {'boxes': 1})
+            state_path = os.path.join(root_dir, STATE_FILENAME)
+            self.assertTrue(os.path.isfile(state_path))
+
+            self.assertTrue(remove_pending_record(annotation_path))
+
+            self.assertFalse(os.path.exists(state_path))
+            self.assertFalse(remove_pending_record(annotation_path))
 
     def test_pending_extension_survives_corrupt_optional_sidecar(self):
         with tempfile.TemporaryDirectory() as root_dir:
