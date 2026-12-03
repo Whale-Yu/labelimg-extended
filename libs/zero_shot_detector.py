@@ -19,6 +19,7 @@ with plain pip and also runs on CPU.
 import importlib.util
 import inspect
 import os
+import shutil
 import threading
 
 # Model weights on the HuggingFace hub. The first run downloads them
@@ -62,6 +63,48 @@ def missing_dependencies():
         if importlib.util.find_spec(package) is None:
             missing.append(package)
     return missing
+
+
+def _requires_pytorch_deformable_attention():
+    """Return whether Grounding DINO must avoid its optional C++ kernel.
+
+    Transformers 4.41 attempts to compile the deformable-attention CUDA
+    extension whenever CUDA and ninja are available. On Windows that probe
+    is guaranteed to fail when the MSVC ``cl.exe`` compiler is not on PATH,
+    producing a long warning for every attention layer before falling back.
+    """
+    return os.name == 'nt' and shutil.which('cl') is None
+
+
+def _load_pretrained_detection_model(auto_config_class, auto_model_class,
+                                     model_id, modeling_module=None):
+    """Load Grounding DINO without probing an unusable custom kernel."""
+    config = auto_config_class.from_pretrained(model_id)
+    use_pytorch_fallback = _requires_pytorch_deformable_attention()
+    original_ninja_check = None
+
+    if use_pytorch_fallback:
+        # Select Transformers' built-in torch.grid_sample implementation
+        # instead of repeatedly trying a missing extension during inference.
+        config.disable_custom_kernels = True
+        if modeling_module is None:
+            try:
+                from transformers.models.grounding_dino import \
+                    modeling_grounding_dino as modeling_module
+            except ImportError:
+                modeling_module = None
+        if (modeling_module is not None and
+                hasattr(modeling_module, 'is_ninja_available')):
+            original_ninja_check = modeling_module.is_ninja_available
+            # Transformers 4.41 does not consult disable_custom_kernels in
+            # the layer constructor, so prevent only its compile-time probe.
+            modeling_module.is_ninja_available = lambda: False
+
+    try:
+        return auto_model_class.from_pretrained(model_id, config=config)
+    finally:
+        if original_ninja_check is not None:
+            modeling_module.is_ninja_available = original_ninja_check
 
 
 def parse_classes(classes):
@@ -176,15 +219,16 @@ def _load_model(model_key):
         try:
             import torch
             from transformers import (
-                AutoModelForZeroShotObjectDetection, AutoProcessor)
+                AutoConfig, AutoModelForZeroShotObjectDetection,
+                AutoProcessor)
         except ImportError as error:
             raise ZeroShotDetectorError(
                 'Failed to import detection dependencies ({}). {}'.format(
                     error, _INSTALL_HINT))
         try:
             processor = AutoProcessor.from_pretrained(model_id)
-            model = AutoModelForZeroShotObjectDetection.from_pretrained(
-                model_id)
+            model = _load_pretrained_detection_model(
+                AutoConfig, AutoModelForZeroShotObjectDetection, model_id)
         except Exception as error:
             raise ZeroShotDetectorError(
                 'Failed to load model "{}" ({}). Check your network '

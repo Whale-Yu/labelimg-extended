@@ -91,6 +91,9 @@ The feature ports the zero-shot pre-annotation of
 `VisioFirm <https://github.com/OschAI/VisioFirm>`_ and runs the same
 Grounding DINO model, but loads it through HuggingFace ``transformers`` so it
 installs with plain pip and also works on CPU.
+On Windows, labelimgx automatically uses Transformers' built-in PyTorch
+attention implementation when the optional MSVC compiler is unavailable, so
+the first AI run does not emit harmless custom-kernel build warnings.
 
 Because zero-shot detection can produce false positives and misses, detected
 boxes immediately enter the normal canvas editor in ``AI Pending`` state.
@@ -186,7 +189,7 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post19``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post20``
 instead of ``main`` once the tag has been published.
 
 The project is based on the archived `HumanSignal/labelImg

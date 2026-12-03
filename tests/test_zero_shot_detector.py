@@ -1,7 +1,9 @@
 import os
+import subprocess
 import sys
 import tempfile
 from unittest import TestCase
+from unittest import mock
 
 import libs.zero_shot_detector as zero_shot_detector
 
@@ -186,6 +188,115 @@ class TestMissingDependencies(TestCase):
         self.assertIsInstance(missing, list)
         for name in missing:
             self.assertIsInstance(name, str)
+
+
+class TestModelLoading(TestCase):
+
+    def test_application_import_does_not_load_ai_dependencies(self):
+        script = (
+            "import sys; import labelImg; "
+            "assert 'torch' not in sys.modules; "
+            "assert 'transformers' not in sys.modules")
+        result = subprocess.run(
+            [sys.executable, '-c', script],
+            cwd=os.path.dirname(os.path.dirname(__file__)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('Error checking compiler version', result.stderr)
+        self.assertNotIn(
+            'Could not load the custom kernel', result.stderr)
+
+    def test_windows_without_msvc_uses_pytorch_fallback(self):
+        with mock.patch.object(zero_shot_detector.os, 'name', 'nt'), \
+                mock.patch.object(
+                    zero_shot_detector.shutil, 'which', return_value=None):
+            self.assertTrue(
+                zero_shot_detector._requires_pytorch_deformable_attention())
+
+    def test_non_windows_keeps_transformers_default(self):
+        with mock.patch.object(zero_shot_detector.os, 'name', 'posix'):
+            self.assertFalse(
+                zero_shot_detector._requires_pytorch_deformable_attention())
+
+    def test_fallback_skips_kernel_probe_and_restores_transformers(self):
+        observations = {}
+
+        class FakeConfig:
+            disable_custom_kernels = False
+
+        class FakeAutoConfig:
+            @staticmethod
+            def from_pretrained(model_id):
+                observations['config_model_id'] = model_id
+                return FakeConfig()
+
+        class FakeModelingModule:
+            @staticmethod
+            def is_ninja_available():
+                return True
+
+        original_ninja_check = FakeModelingModule.is_ninja_available
+
+        class FakeAutoModel:
+            @staticmethod
+            def from_pretrained(model_id, config=None):
+                observations['model_id'] = model_id
+                observations['fallback_enabled'] = \
+                    config.disable_custom_kernels
+                observations['ninja_during_load'] = \
+                    FakeModelingModule.is_ninja_available()
+                return 'model'
+
+        with mock.patch.object(
+                zero_shot_detector,
+                '_requires_pytorch_deformable_attention',
+                return_value=True):
+            model = zero_shot_detector._load_pretrained_detection_model(
+                FakeAutoConfig, FakeAutoModel, 'tiny-model',
+                FakeModelingModule)
+
+        self.assertEqual(model, 'model')
+        self.assertEqual(observations['config_model_id'], 'tiny-model')
+        self.assertEqual(observations['model_id'], 'tiny-model')
+        self.assertTrue(observations['fallback_enabled'])
+        self.assertFalse(observations['ninja_during_load'])
+        self.assertIs(
+            FakeModelingModule.is_ninja_available, original_ninja_check)
+
+    def test_fallback_restores_transformers_after_load_failure(self):
+        class FakeConfig:
+            disable_custom_kernels = False
+
+        class FakeAutoConfig:
+            @staticmethod
+            def from_pretrained(_model_id):
+                return FakeConfig()
+
+        class FakeModelingModule:
+            @staticmethod
+            def is_ninja_available():
+                return True
+
+        original_ninja_check = FakeModelingModule.is_ninja_available
+
+        class FailingAutoModel:
+            @staticmethod
+            def from_pretrained(_model_id, config=None):
+                raise RuntimeError('load failed')
+
+        with mock.patch.object(
+                zero_shot_detector,
+                '_requires_pytorch_deformable_attention',
+                return_value=True):
+            with self.assertRaisesRegex(RuntimeError, 'load failed'):
+                zero_shot_detector._load_pretrained_detection_model(
+                    FakeAutoConfig, FailingAutoModel, 'tiny-model',
+                    FakeModelingModule)
+
+        self.assertIs(
+            FakeModelingModule.is_ninja_available, original_ninja_check)
 
 
 class TestDetectObjects(TestCase):

@@ -1,6 +1,14 @@
 History
 =======
 
+1.8.6.post20
+------------
+
+* Prevented Transformers from repeatedly attempting to compile Grounding
+  DINO's optional CUDA attention kernel on Windows systems where ``cl.exe``
+  is unavailable. Auto annotation now selects the built-in PyTorch fallback
+  without printing misleading compiler and DLL warnings.
+
 1.8.6.post19
 ------------
 
