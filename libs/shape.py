@@ -163,10 +163,84 @@ class Shape(object):
             assert False, "unsupported vertex shape"
 
     def nearest_vertex(self, point, epsilon):
+        nearest_index = None
+        nearest_distance = None
         for i, p in enumerate(self.points):
-            if distance(p - point) <= epsilon:
-                return i
+            current_distance = distance(p - point)
+            if (current_distance <= epsilon and
+                    (nearest_distance is None or
+                     current_distance < nearest_distance)):
+                nearest_index = i
+                nearest_distance = current_distance
+        return nearest_index
+
+    @staticmethod
+    def _segment_orientation(point1, point2, tolerance=1e-6):
+        delta_x = abs(point2.x() - point1.x())
+        delta_y = abs(point2.y() - point1.y())
+        if delta_y <= tolerance and delta_x > tolerance:
+            return 'horizontal'
+        if delta_x <= tolerance and delta_y > tolerance:
+            return 'vertical'
         return None
+
+    def is_axis_aligned_rectangle(self, tolerance=1e-6):
+        """Return whether this shape is a non-degenerate editable rectangle."""
+        if not self.is_closed() or len(self.points) != 4:
+            return False
+
+        orientations = []
+        for index, point in enumerate(self.points):
+            next_point = self.points[(index + 1) % 4]
+            orientation = self._segment_orientation(
+                point, next_point, tolerance)
+            if orientation is None:
+                return False
+            orientations.append(orientation)
+
+        return (orientations[0] == orientations[2] and
+                orientations[1] == orientations[3] and
+                orientations[0] != orientations[1] and
+                self.bounding_rect().width() > tolerance and
+                self.bounding_rect().height() > tolerance)
+
+    def edge_orientation(self, index):
+        """Return ``horizontal``/``vertical`` for one rectangle edge."""
+        if not self.is_axis_aligned_rectangle():
+            return None
+        point1 = self.points[index]
+        point2 = self.points[(index + 1) % 4]
+        return self._segment_orientation(point1, point2)
+
+    def nearest_edge(self, point, epsilon):
+        """Return the nearest finite rectangle edge within ``epsilon``."""
+        if not self.is_axis_aligned_rectangle():
+            return None
+
+        nearest_index = None
+        nearest_distance = None
+        for index, point1 in enumerate(self.points):
+            point2 = self.points[(index + 1) % 4]
+            delta_x = point2.x() - point1.x()
+            delta_y = point2.y() - point1.y()
+            length_squared = delta_x * delta_x + delta_y * delta_y
+            if length_squared <= 0:
+                continue
+
+            projection = (((point.x() - point1.x()) * delta_x +
+                           (point.y() - point1.y()) * delta_y) /
+                          length_squared)
+            projection = min(1.0, max(0.0, projection))
+            nearest_point = QPointF(
+                point1.x() + projection * delta_x,
+                point1.y() + projection * delta_y)
+            current_distance = distance(nearest_point - point)
+            if (current_distance <= epsilon and
+                    (nearest_distance is None or
+                     current_distance < nearest_distance)):
+                nearest_index = index
+                nearest_distance = current_distance
+        return nearest_index
 
     def contains_point(self, point):
         return self.make_path().contains(point)

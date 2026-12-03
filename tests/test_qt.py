@@ -3,8 +3,8 @@ import os
 import tempfile
 from unittest import TestCase, mock
 
-from PyQt5.QtCore import QEventLoop, QPointF, QTimer, Qt
-from PyQt5.QtGui import QImage
+from PyQt5.QtCore import QEvent, QEventLoop, QPointF, QTimer, Qt
+from PyQt5.QtGui import QImage, QMouseEvent
 from PyQt5.QtWidgets import QDialog, QHeaderView, QMessageBox, QToolButton
 
 from labelImg import get_main_app
@@ -81,6 +81,92 @@ class TestMainWindow(TestCase):
         ]
         self.assertIn('target', combo_labels)
         self.win.set_clean()
+
+    def test_edge_drag_updates_geometry_and_preserves_ai_provenance(self):
+        with tempfile.TemporaryDirectory() as image_dir:
+            image_path = os.path.join(image_dir, 'resize.png')
+            image = QImage(200, 150, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+            self.assertTrue(self.win.load_file(image_path))
+
+            shape = Shape(label='target')
+            for point in ((20, 30), (120, 30), (120, 90), (20, 90)):
+                shape.add_point(QPointF(*point))
+            shape.close()
+            shape.auto_generated = True
+            shape.dashed = True
+            self.win.canvas.load_shapes([shape])
+            self.win.add_label(shape)
+            self.win.set_clean()
+
+            moved = []
+            self.win.canvas.shapeMoved.connect(lambda: moved.append(True))
+
+            def mouse_event(event_type, image_pos, button, buttons):
+                widget_pos = (
+                    (image_pos + self.win.canvas.offset_to_center()) *
+                    self.win.canvas.scale)
+                return QMouseEvent(
+                    event_type, widget_pos, button, buttons, Qt.NoModifier)
+
+            # Hover the right edge and complete the real event sequence.
+            hover_event = mouse_event(
+                QEvent.MouseMove, QPointF(120, 60),
+                Qt.NoButton, Qt.NoButton)
+            self.win.canvas.mouseMoveEvent(hover_event)
+            self.assertIs(self.win.canvas.h_shape, shape)
+            self.assertEqual(self.win.canvas.h_edge, 1)
+            self.assertEqual(
+                self.win.canvas.current_cursor(), Qt.SizeHorCursor)
+            self.assertEqual(moved, [])
+
+            press_event = mouse_event(
+                QEvent.MouseButtonPress, QPointF(120, 60),
+                Qt.LeftButton, Qt.LeftButton)
+            self.win.canvas.mousePressEvent(press_event)
+            self.assertIs(self.win.canvas.selected_shape, shape)
+            self.assertEqual(moved, [])
+
+            image_pos = QPointF(150, 60)
+            drag_event = mouse_event(
+                QEvent.MouseMove, image_pos, Qt.NoButton, Qt.LeftButton)
+            expected_x = (
+                self.win.canvas.transform_pos(drag_event.pos()).x() +
+                self.win.canvas.edge_drag_offset)
+            self.win.canvas.mouseMoveEvent(drag_event)
+
+            release_event = mouse_event(
+                QEvent.MouseButtonRelease, image_pos,
+                Qt.LeftButton, Qt.NoButton)
+            self.win.canvas.mouseReleaseEvent(release_event)
+            self.assertEqual(
+                self.win.canvas.current_cursor(), Qt.SizeHorCursor)
+            self.assertEqual(len(moved), 1)
+
+            was_dirty = self.win.dirty
+            self.win.set_clean()
+
+            self.assertAlmostEqual(shape[1].x(), expected_x)
+            self.assertAlmostEqual(shape[2].x(), expected_x)
+            saved_width = int(expected_x) - 20
+            self.assertEqual(
+                self.win.label_list.item(0).text(),
+                'target  [x:20 y:30 w:{} h:60 area:{}]'.format(
+                    saved_width, saved_width * 60))
+            self.assertTrue(was_dirty)
+            self.assertTrue(shape.auto_generated)
+            self.assertTrue(shape.dashed)
+
+            leave_event = mouse_event(
+                QEvent.MouseMove, QPointF(180, 130),
+                Qt.NoButton, Qt.NoButton)
+            self.win.canvas.mouseMoveEvent(leave_event)
+            self.assertIsNone(self.win.canvas.h_shape)
+            self.assertIsNone(self.win.canvas.h_edge)
+            self.assertEqual(
+                self.win.canvas.current_cursor(), Qt.ArrowCursor)
+            self.assertEqual(len(moved), 1)
 
     def test_no_object_marker_persists_and_does_not_rewrite_classes(self):
         with tempfile.TemporaryDirectory() as output_dir:

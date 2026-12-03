@@ -1,6 +1,21 @@
 History
 =======
 
+1.8.6.post22
+------------
+
+* Added direct resizing from all four rectangle edges. Horizontal edges move
+  vertically, vertical edges move horizontally, and a small pointer offset is
+  preserved so an edge does not jump when dragging begins.
+* Replaced corner hand cursors with the matching diagonal resize cursors while
+  keeping corner width and height edits independent. Corner and edge edits are
+  constrained to the image and cannot collapse or cross the opposite handle.
+* Made resize hit areas visually consistent at every zoom level and selected
+  the genuinely nearest corner for small, overlapping UAV handles.
+* Hardened resize state across mouse release, shape deletion, visibility
+  changes, image loading, and canvas reset so stale handles cannot select a
+  removed box.
+
 1.8.6.post21
 ------------
 

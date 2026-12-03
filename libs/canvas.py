@@ -17,6 +17,10 @@ CURSOR_POINT = Qt.PointingHandCursor
 CURSOR_DRAW = Qt.CrossCursor
 CURSOR_MOVE = Qt.ClosedHandCursor
 CURSOR_GRAB = Qt.OpenHandCursor
+CURSOR_SIZE_VERTICAL = Qt.SizeVerCursor
+CURSOR_SIZE_HORIZONTAL = Qt.SizeHorCursor
+CURSOR_SIZE_BACK_DIAGONAL = Qt.SizeBDiagCursor
+CURSOR_SIZE_FORWARD_DIAGONAL = Qt.SizeFDiagCursor
 
 # class Canvas(QGLWidget):
 
@@ -35,6 +39,7 @@ class Canvas(QWidget):
     CREATE, EDIT = list(range(2))
 
     epsilon = 11.0
+    minimum_box_size = 1.0
 
     def __init__(self, *args, **kwargs):
         super(Canvas, self).__init__(*args, **kwargs)
@@ -57,6 +62,8 @@ class Canvas(QWidget):
         self.hide_background = False
         self.h_shape = None
         self.h_vertex = None
+        self.h_edge = None
+        self.edge_drag_offset = 0.0
         self._painter = QPainter()
         self._cursor = CURSOR_DEFAULT
         # Menus:
@@ -137,10 +144,49 @@ class Canvas(QWidget):
     def un_highlight(self):
         if self.h_shape:
             self.h_shape.highlight_clear()
-        self.h_vertex = self.h_shape = None
+        self.h_vertex = self.h_edge = self.h_shape = None
+        self.edge_drag_offset = 0.0
+        self._cursor = CURSOR_DEFAULT
+        if self.current_cursor() is not None:
+            QApplication.changeOverrideCursor(CURSOR_DEFAULT)
 
     def selected_vertex(self):
         return self.h_vertex is not None
+
+    def selected_edge(self):
+        return self.h_edge is not None
+
+    def hit_test_resize_handle(self, shape, point):
+        """Return the nearest resize handle, with corners taking priority."""
+        scale = abs(self.scale) if self.scale else 1.0
+        tolerance = self.epsilon / scale
+        vertex = shape.nearest_vertex(point, tolerance)
+        if vertex is not None:
+            return 'vertex', vertex
+        edge = shape.nearest_edge(point, tolerance)
+        if edge is not None:
+            return 'edge', edge
+        return None
+
+    @staticmethod
+    def vertex_resize_cursor(shape, index):
+        """Choose a diagonal cursor from the vertex's physical position."""
+        point = shape[index]
+        center = shape.bounding_rect().center()
+        same_diagonal = ((point.x() <= center.x()) ==
+                         (point.y() <= center.y()))
+        if same_diagonal:
+            return CURSOR_SIZE_FORWARD_DIAGONAL
+        return CURSOR_SIZE_BACK_DIAGONAL
+
+    @staticmethod
+    def edge_resize_cursor(shape, index):
+        orientation = shape.edge_orientation(index)
+        if orientation == 'horizontal':
+            return CURSOR_SIZE_VERTICAL
+        if orientation == 'vertical':
+            return CURSOR_SIZE_HORIZONTAL
+        return CURSOR_DEFAULT
 
     def mouseMoveEvent(self, ev):
         """Update line with last point and current coordinates."""
@@ -209,14 +255,26 @@ class Canvas(QWidget):
                 self.repaint()
             return
 
-        # Polygon/Vertex moving.
+        # Shape/vertex/edge moving.
         if Qt.LeftButton & ev.buttons():
             if self.selected_vertex():
-                self.bounded_move_vertex(pos)
-                self.shapeMoved.emit()
+                if self.bounded_move_vertex(pos):
+                    self.shapeMoved.emit()
                 self.repaint()
 
                 # Display annotation width and height while moving vertex
+                point1 = self.h_shape[1]
+                point3 = self.h_shape[3]
+                current_width = abs(point1.x() - point3.x())
+                current_height = abs(point1.y() - point3.y())
+                self.parent().window().label_coordinates.setText(
+                        'Width: %d, Height: %d / X: %d; Y: %d' % (current_width, current_height, pos.x(), pos.y()))
+            elif self.selected_edge():
+                if self.bounded_move_edge(pos):
+                    self.shapeMoved.emit()
+                self.repaint()
+
+                # Display annotation width and height while moving an edge.
                 point1 = self.h_shape[1]
                 point3 = self.h_shape[3]
                 current_width = abs(point1.x() - point3.x())
@@ -245,29 +303,40 @@ class Canvas(QWidget):
                 self.update()
             return
 
-        # Just hovering over the canvas, 2 possibilities:
+        # Just hovering over the canvas, 3 possibilities:
         # - Highlight shapes
         # - Highlight vertex
+        # - Select a rectangle edge resize handle
         # Update shape/vertex fill and tooltip value accordingly.
         self.setToolTip("Image")
         for shape in reversed([s for s in self.shapes if self.isVisible(s)]):
-            # Look for a nearby vertex to highlight. If that fails,
-            # check if we happen to be inside a shape.
-            index = shape.nearest_vertex(pos, self.epsilon)
-            if index is not None:
+            # Corners take priority over edges, and edges over moving the box.
+            handle = self.hit_test_resize_handle(shape, pos)
+            if handle is not None and handle[0] == 'vertex':
+                index = handle[1]
                 if self.selected_vertex():
                     self.h_shape.highlight_clear()
-                self.h_vertex, self.h_shape = index, shape
+                self.h_vertex, self.h_edge, self.h_shape = index, None, shape
                 shape.highlight_vertex(index, shape.MOVE_VERTEX)
-                self.override_cursor(CURSOR_POINT)
-                self.setToolTip("Click & drag to move point")
+                self.override_cursor(self.vertex_resize_cursor(shape, index))
+                self.setToolTip("Click & drag to resize from this corner")
+                self.setStatusTip(self.toolTip())
+                self.update()
+                break
+            elif handle is not None and handle[0] == 'edge':
+                index = handle[1]
+                if self.selected_vertex():
+                    self.h_shape.highlight_clear()
+                self.h_vertex, self.h_edge, self.h_shape = None, index, shape
+                self.override_cursor(self.edge_resize_cursor(shape, index))
+                self.setToolTip("Click & drag to resize this edge")
                 self.setStatusTip(self.toolTip())
                 self.update()
                 break
             elif shape.contains_point(pos):
                 if self.selected_vertex():
                     self.h_shape.highlight_clear()
-                self.h_vertex, self.h_shape = None, shape
+                self.h_vertex, self.h_edge, self.h_shape = None, None, shape
                 self.setToolTip(
                     "Click & drag to move shape '%s'" % shape.label)
                 self.setStatusTip(self.toolTip())
@@ -286,7 +355,7 @@ class Canvas(QWidget):
             if self.h_shape:
                 self.h_shape.highlight_clear()
                 self.update()
-            self.h_vertex, self.h_shape = None, None
+            self.h_vertex, self.h_edge, self.h_shape = None, None, None
             self.override_cursor(CURSOR_DEFAULT)
 
     def mousePressEvent(self, ev):
@@ -319,10 +388,32 @@ class Canvas(QWidget):
                 self.selected_shape_copy = None
                 self.repaint()
         elif ev.button() == Qt.LeftButton and self.selected_shape:
-            if self.selected_vertex():
-                self.override_cursor(CURSOR_POINT)
-            else:
+            pos = self.transform_pos(ev.pos())
+            shape = self.selected_shape
+            handle = None
+            if shape in self.shapes and self.isVisible(shape):
+                handle = self.hit_test_resize_handle(shape, pos)
+
+            if self.selected_vertex() and self.h_shape:
+                self.h_shape.highlight_clear()
+            self.h_vertex = self.h_edge = self.h_shape = None
+
+            if handle is not None and handle[0] == 'vertex':
+                self.h_vertex, self.h_shape = handle[1], shape
+                shape.highlight_vertex(self.h_vertex, shape.MOVE_VERTEX)
+                self.override_cursor(
+                    self.vertex_resize_cursor(shape, self.h_vertex))
+            elif handle is not None and handle[0] == 'edge':
+                self.h_edge, self.h_shape = handle[1], shape
+                self.override_cursor(
+                    self.edge_resize_cursor(shape, self.h_edge))
+            elif shape in self.shapes and shape.contains_point(pos):
+                self.h_shape = shape
                 self.override_cursor(CURSOR_GRAB)
+            else:
+                self.un_highlight()
+                self.override_cursor(CURSOR_DEFAULT)
+            self.update()
         elif ev.button() == Qt.LeftButton:
             pos = self.transform_pos(ev.pos())
             if self.drawing():
@@ -395,15 +486,36 @@ class Canvas(QWidget):
         self.update()
 
     def select_shape_point(self, point):
-        """Select the first shape created which contains this point."""
+        """Select the topmost resize handle or shape at ``point``."""
         self.de_select_shape()
-        if self.selected_vertex():  # A vertex is marked for selection.
-            index, shape = self.h_vertex, self.h_shape
-            shape.highlight_vertex(index, shape.MOVE_VERTEX)
-            self.select_shape(shape)
-            return self.h_vertex
+        self.un_highlight()
+
         for shape in reversed(self.shapes):
-            if self.isVisible(shape) and shape.contains_point(point):
+            if not self.isVisible(shape):
+                continue
+
+            handle = self.hit_test_resize_handle(shape, point)
+            if handle is not None and handle[0] == 'vertex':
+                index = handle[1]
+                self.h_vertex, self.h_shape = index, shape
+                shape.highlight_vertex(index, shape.MOVE_VERTEX)
+                self.override_cursor(self.vertex_resize_cursor(shape, index))
+                self.select_shape(shape)
+                return index
+            if handle is not None and handle[0] == 'edge':
+                edge = handle[1]
+                self.h_edge, self.h_shape = edge, shape
+                orientation = shape.edge_orientation(edge)
+                if orientation == 'horizontal':
+                    self.edge_drag_offset = shape[edge].y() - point.y()
+                else:
+                    self.edge_drag_offset = shape[edge].x() - point.x()
+                self.override_cursor(self.edge_resize_cursor(shape, edge))
+                self.select_shape(shape)
+                return edge
+            if shape.contains_point(point):
+                self.h_shape = shape
+                self.override_cursor(CURSOR_GRAB)
                 self.select_shape(shape)
                 self.calculate_offsets(shape, point)
                 return self.selected_shape
@@ -440,17 +552,22 @@ class Canvas(QWidget):
             clipped_y = min(max(0, pos.y()), size.height())
             pos = QPointF(clipped_x, clipped_y)
 
-        if self.draw_square:
-            opposite_point_index = (index + 2) % 4
-            opposite_point = shape[opposite_point_index]
-
-            min_size = min(abs(pos.x() - opposite_point.x()), abs(pos.y() - opposite_point.y()))
-            direction_x = -1 if pos.x() - opposite_point.x() < 0 else 1
-            direction_y = -1 if pos.y() - opposite_point.y() < 0 else 1
-            shift_pos = QPointF(opposite_point.x() + direction_x * min_size - point.x(),
-                                opposite_point.y() + direction_y * min_size - point.y())
-        else:
-            shift_pos = pos - point
+        # Square mode constrains creation only. During editing a corner always
+        # controls width and height independently, while staying on its side
+        # of the fixed opposite corner.
+        opposite_point_index = (index + 2) % 4
+        opposite_point = shape[opposite_point_index]
+        direction_x = -1 if point.x() < opposite_point.x() else 1
+        direction_y = -1 if point.y() < opposite_point.y() else 1
+        target_x = self._constrain_edge_coordinate(
+            pos.x(), opposite_point.x(), direction_x,
+            self.pixmap.width(), self.minimum_box_size)
+        target_y = self._constrain_edge_coordinate(
+            pos.y(), opposite_point.y(), direction_y,
+            self.pixmap.height(), self.minimum_box_size)
+        shift_pos = QPointF(target_x - point.x(), target_y - point.y())
+        if not shift_pos:
+            return False
 
         shape.move_vertex_by(index, shift_pos)
 
@@ -466,6 +583,60 @@ class Canvas(QWidget):
             right_shift = QPointF(0, shift_pos.y())
         shape.move_vertex_by(right_index, right_shift)
         shape.move_vertex_by(left_index, left_shift)
+        return bool(shift_pos)
+
+    @staticmethod
+    def _constrain_edge_coordinate(value, opposite, direction, maximum,
+                                   minimum_size):
+        value = min(maximum, max(0.0, value))
+        if direction < 0:
+            maximum_value = max(0.0, opposite - minimum_size)
+            return min(value, maximum_value)
+        minimum_value = min(maximum, opposite + minimum_size)
+        return max(value, minimum_value)
+
+    def bounded_move_edge(self, pos):
+        """Move one rectangle edge along its normal while keeping its mate."""
+        edge, shape = self.h_edge, self.h_shape
+        if edge is None or shape is None:
+            return False
+
+        orientation = shape.edge_orientation(edge)
+        if orientation is None:
+            return False
+
+        first_index = edge
+        second_index = (edge + 1) % 4
+        opposite_index = (edge + 2) % 4
+        first_point = shape[first_index]
+        second_point = shape[second_index]
+        opposite_point = shape[opposite_index]
+
+        if orientation == 'horizontal':
+            current = first_point.y()
+            opposite = opposite_point.y()
+            direction = -1 if current < opposite else 1
+            value = self._constrain_edge_coordinate(
+                pos.y() + self.edge_drag_offset,
+                opposite, direction, self.pixmap.height(),
+                self.minimum_box_size)
+            if abs(value - current) <= 1e-9:
+                return False
+            shape[first_index] = QPointF(first_point.x(), value)
+            shape[second_index] = QPointF(second_point.x(), value)
+        else:
+            current = first_point.x()
+            opposite = opposite_point.x()
+            direction = -1 if current < opposite else 1
+            value = self._constrain_edge_coordinate(
+                pos.x() + self.edge_drag_offset,
+                opposite, direction, self.pixmap.width(),
+                self.minimum_box_size)
+            if abs(value - current) <= 1e-9:
+                return False
+            shape[first_index] = QPointF(value, first_point.y())
+            shape[second_index] = QPointF(value, second_point.y())
+        return True
 
     def bounded_move_shape(self, shape, pos):
         if self.out_of_pixmap(pos):
@@ -500,6 +671,8 @@ class Canvas(QWidget):
     def delete_selected(self):
         if self.selected_shape:
             shape = self.selected_shape
+            if self.h_shape is shape:
+                self.un_highlight()
             self.shapes.remove(self.selected_shape)
             self.selected_shape = None
             self.update()
@@ -781,6 +954,7 @@ class Canvas(QWidget):
         self.update()
 
     def load_pixmap(self, pixmap):
+        self.un_highlight()
         self.pixmap = pixmap
         self.shapes = []
         # Switching images discards unapproved proposals.
@@ -789,12 +963,15 @@ class Canvas(QWidget):
         self.repaint()
 
     def load_shapes(self, shapes):
+        self.un_highlight()
         self.shapes = list(shapes)
         self.current = None
         self.repaint()
 
     def set_shape_visible(self, shape, value):
         self.visible[shape] = value
+        if not value and self.h_shape is shape:
+            self.un_highlight()
         self.repaint()
 
     def current_cursor(self):
@@ -814,6 +991,7 @@ class Canvas(QWidget):
         QApplication.restoreOverrideCursor()
 
     def reset_state(self):
+        self.un_highlight()
         self.restore_cursor()
         self.pixmap = None
         self.update()

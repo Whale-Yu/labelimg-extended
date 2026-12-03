@@ -108,6 +108,12 @@ standard annotation tools; manually added boxes retain their normal class
 color and solid outline. Box provenance and edits are persisted, so switching
 images or restarting the app does not discard the visual distinction or work.
 
+Rectangles can be resized from either their corners or edges. Corner handles
+use diagonal resize cursors and adjust width and height independently; the top
+and bottom edges adjust only height, while the left and right edges adjust only
+width. Resize hit areas remain the same visual size at every zoom level, which
+also makes small-object editing more predictable.
+
 Before a single-image AI result is saved, an existing ``classes.txt`` is
 reloaded as the authoritative class-ID order. If non-empty YOLO labels exist
 without ``classes.txt``, auto annotation stops rather than guessing a mapping.
@@ -194,7 +200,7 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post21``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post22``
 instead of ``main`` once the tag has been published.
 
 The project is based on the archived `HumanSignal/labelImg
