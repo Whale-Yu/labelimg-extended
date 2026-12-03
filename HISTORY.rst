@@ -1,6 +1,15 @@
 History
 =======
 
+1.8.6.post23
+------------
+
+* Replaced the dense default AI outline with a custom 14-pixel dash and
+  10-pixel gap, using flat segment caps so pending boxes remain clearly
+  different from solid manual annotations.
+* Compensated the dash pattern for pen width and canvas zoom, preserving the
+  same visual spacing from 0.5x through high-magnification editing.
+
 1.8.6.post22
 ------------
 

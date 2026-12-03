@@ -25,6 +25,11 @@ class Shape(object):
 
     MOVE_VERTEX, NEAR_VERTEX = range(2)
 
+    # AI-pending boxes should remain unmistakably dashed at every zoom level.
+    # These values are target screen-pixel lengths, not painter coordinates.
+    DASH_LENGTH_PX = 14.0
+    DASH_GAP_PX = 10.0
+
     # The following class variables influence the drawing
     # of _all_ shape objects.
     line_color = DEFAULT_LINE_COLOR
@@ -90,14 +95,28 @@ class Shape(object):
     def set_open(self):
         self._closed = False
 
+    def line_pen(self, color):
+        """Build a line pen whose AI dash rhythm is stable on screen."""
+        pen = QPen(color)
+        # Try using integer sizes for smoother drawing(?)
+        pen.setWidth(max(1, int(round(2.0 / self.scale))))
+        if self.dashed:
+            scale = abs(self.scale) if self.scale else 1.0
+            screen_pen_width = max(1e-6, pen.widthF() * scale)
+            pen.setStyle(Qt.CustomDashLine)
+            pen.setDashPattern([
+                self.DASH_LENGTH_PX / screen_pen_width,
+                self.DASH_GAP_PX / screen_pen_width,
+            ])
+            # Square caps visually shorten the gaps; flat caps preserve the
+            # deliberately open spacing between AI segments.
+            pen.setCapStyle(Qt.FlatCap)
+        return pen
+
     def paint(self, painter):
         if self.points:
             color = self.select_line_color if self.selected else self.line_color
-            pen = QPen(color)
-            if self.dashed:
-                pen.setStyle(Qt.DashLine)
-            # Try using integer sizes for smoother drawing(?)
-            pen.setWidth(max(1, int(round(2.0 / self.scale))))
+            pen = self.line_pen(color)
             painter.setPen(pen)
 
             line_path = QPainterPath()

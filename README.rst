@@ -40,8 +40,8 @@ Current extensions
   from the dedicated ``Auto Annotate`` action at the bottom of the left
   toolbar (``Ctrl+Shift+Z``). Configure it in a compact dialog; its icon
   turns purple while configured. Detections immediately become editable
-  purple dashed boxes: move, resize, delete or supplement them, then approve
-  the corrected image as a whole.
+  purple boxes with long, widely spaced dashes: move, resize, delete or
+  supplement them, then approve the corrected image as a whole.
 * Batch-detect every unannotated image and persist the results as ``AI
   Pending``. A separate review sidecar keeps provisional labels out of the
   reviewed count until a human explicitly confirms each image.
@@ -102,7 +102,8 @@ label and its per-image review record, but never the shared ``classes.txt``.
 
 Because zero-shot detection can produce false positives and misses, detected
 boxes immediately enter the normal canvas editor in ``AI Pending`` state.
-AI-generated boxes use a dedicated purple dashed outline. Drag or resize
+AI-generated boxes use a dedicated purple outline with long, widely spaced
+dashes whose on-screen rhythm stays stable while zooming. Drag or resize
 inaccurate boxes, delete false positives, and draw missing boxes with the
 standard annotation tools; manually added boxes retain their normal class
 color and solid outline. Box provenance and edits are persisted, so switching
@@ -200,7 +201,7 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post22``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post23``
 instead of ``main`` once the tag has been published.
 
 The project is based on the archived `HumanSignal/labelImg

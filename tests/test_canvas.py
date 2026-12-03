@@ -1,7 +1,7 @@
 import unittest
 
 from PyQt5.QtCore import QEvent, QPointF, Qt
-from PyQt5.QtGui import QImage, QMouseEvent, QPixmap
+from PyQt5.QtGui import QColor, QImage, QMouseEvent, QPixmap
 from PyQt5.QtWidgets import QApplication
 
 from libs.canvas import (Canvas, CURSOR_SIZE_BACK_DIAGONAL,
@@ -61,6 +61,31 @@ class TestCanvasStrictQtPainting(unittest.TestCase):
         self.assertEqual(len(received), 1)
         self.assertAlmostEqual(received[0][0], 1.25)
         self.assertEqual(received[0][1], Qt.Horizontal)
+
+    def test_ai_dash_pattern_is_sparse_and_scale_stable(self):
+        shape = Shape(label='AI Pending')
+        shape.dashed = True
+        original_scale = Shape.scale
+        try:
+            for scale in (0.5, 1.0, 2.0, 3.0):
+                Shape.scale = scale
+                pen = shape.line_pen(QColor(157, 78, 221))
+                pattern = pen.dashPattern()
+                screen_pen_width = pen.widthF() * scale
+                self.assertEqual(pen.style(), Qt.CustomDashLine)
+                self.assertEqual(pen.capStyle(), Qt.FlatCap)
+                self.assertAlmostEqual(
+                    pattern[0] * screen_pen_width,
+                    Shape.DASH_LENGTH_PX)
+                self.assertAlmostEqual(
+                    pattern[1] * screen_pen_width,
+                    Shape.DASH_GAP_PX)
+        finally:
+            Shape.scale = original_scale
+
+        shape.dashed = False
+        self.assertEqual(
+            shape.line_pen(QColor(0, 255, 0)).style(), Qt.SolidLine)
 
 
 class TestCanvasRectangleResize(unittest.TestCase):
