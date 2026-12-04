@@ -4,17 +4,19 @@
 import os
 
 try:
-    from PyQt5.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
+    from PyQt5.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot
     from PyQt5.QtWidgets import (
         QApplication, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox,
-        QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-        QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+        QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
+        QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+        QStackedWidget, QVBoxLayout, QWidget)
 except ImportError:
-    from PyQt4.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
+    from PyQt4.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot
     from PyQt4.QtGui import (
         QApplication, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox,
-        QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-        QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+        QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
+        QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+        QStackedWidget, QVBoxLayout, QWidget)
 
 from libs.zero_shot_detector import (
     DEFAULT_BOX_THRESHOLD, DEFAULT_MODEL, DEFAULT_TEXT_THRESHOLD,
@@ -212,6 +214,7 @@ class AutoAnnotateConfigDialog(QDialog):
         self._compute_refresh_pending = False
         self._pending_device_restore = None
         self._gpu_setup_command = u''
+        self._wrapped_height_update_pending = False
         self.setWindowTitle(u'AI Pre-annotator Configuration')
         self.setModal(True)
         self.setMinimumWidth(560)
@@ -292,8 +295,9 @@ class AutoAnnotateConfigDialog(QDialog):
         zero_fields_layout = QFormLayout()
         zero_fields_layout.setContentsMargins(0, 0, 0, 0)
         zero_fields_layout.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        zero_fields_layout.setRowWrapPolicy(QFormLayout.WrapLongRows)
         zero_fields_layout.addRow(u'Classes', self.classes_edit)
-        zero_fields_layout.addRow(u'', self.classes_error_label)
+        zero_fields_layout.addRow(self.classes_error_label)
         zero_fields_layout.addRow(
             u'Open-vocabulary model', self.model_combo)
         zero_fields_layout.addRow(
@@ -301,6 +305,8 @@ class AutoAnnotateConfigDialog(QDialog):
         zero_fields_layout.addRow(
             u'Text threshold', self.text_threshold_spin)
         self.zero_shot_page = QWidget()
+        self.zero_shot_page.setSizePolicy(
+            QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.zero_shot_page.setLayout(zero_fields_layout)
 
         self.custom_model_path_edit = QLineEdit()
@@ -321,13 +327,20 @@ class AutoAnnotateConfigDialog(QDialog):
 
         self.custom_model_trust_label = QLabel(
             u'Only load trusted .pt model files.')
+        self.custom_model_trust_label.setWordWrap(True)
+        self.custom_model_trust_label.setSizePolicy(
+            QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.custom_model_trust_label.setStyleSheet(u'color: #7b8794;')
         self.custom_model_summary_label = QLabel(u'No model selected.')
         self.custom_model_summary_label.setWordWrap(True)
+        self.custom_model_summary_label.setSizePolicy(
+            QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.custom_model_summary_label.setStyleSheet(u'color: #475569;')
         self.custom_model_error_label = QLabel()
         self.custom_model_error_label.setObjectName(u'errorLabel')
         self.custom_model_error_label.setWordWrap(True)
+        self.custom_model_error_label.setSizePolicy(
+            QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.custom_model_error_label.setVisible(False)
 
         self.confidence_threshold_spin = QDoubleSpinBox()
@@ -352,11 +365,12 @@ class AutoAnnotateConfigDialog(QDialog):
         custom_fields_layout.setContentsMargins(0, 0, 0, 0)
         custom_fields_layout.setLabelAlignment(
             Qt.AlignLeft | Qt.AlignVCenter)
+        custom_fields_layout.setRowWrapPolicy(QFormLayout.WrapLongRows)
         custom_fields_layout.addRow(u'Model file', path_container)
-        custom_fields_layout.addRow(u'', self.custom_model_trust_label)
+        custom_fields_layout.addRow(self.custom_model_trust_label)
         custom_fields_layout.addRow(
             u'Model summary', self.custom_model_summary_label)
-        custom_fields_layout.addRow(u'', self.custom_model_error_label)
+        custom_fields_layout.addRow(self.custom_model_error_label)
         custom_fields_layout.addRow(
             u'Confidence threshold', self.confidence_threshold_spin)
         custom_fields_layout.addRow(
@@ -364,11 +378,23 @@ class AutoAnnotateConfigDialog(QDialog):
         custom_fields_layout.addRow(
             u'Model classes', self.custom_model_classes_edit)
         self.custom_model_page = QWidget()
+        self.custom_model_page.setSizePolicy(
+            QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.custom_model_page.setLayout(custom_fields_layout)
 
         self.mode_stack = QStackedWidget()
+        self.mode_stack.setSizePolicy(
+            QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.mode_stack.addWidget(self.zero_shot_page)
         self.mode_stack.addWidget(self.custom_model_page)
+        self.mode_scroll_area = QScrollArea()
+        self.mode_scroll_area.setObjectName(u'autoAnnotateModeScroll')
+        self.mode_scroll_area.setFrameShape(QFrame.NoFrame)
+        self.mode_scroll_area.setWidgetResizable(True)
+        self.mode_scroll_area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff)
+        self.mode_scroll_area.setMinimumHeight(120)
+        self.mode_scroll_area.setWidget(self.mode_stack)
 
         self.device_combo = QComboBox()
         self.device_combo.addItem(u'CPU (default)', DEVICE_CPU)
@@ -377,6 +403,8 @@ class AutoAnnotateConfigDialog(QDialog):
             self._device_selected_by_user)
         self.device_status_label = QLabel()
         self.device_status_label.setWordWrap(True)
+        self.device_status_label.setSizePolicy(
+            QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.device_status_label.setOpenExternalLinks(True)
         self.device_status_label.setStyleSheet(u'color: #64748b;')
         self.gpu_setup_button = QPushButton(u'Copy GPU Setup Command')
@@ -403,8 +431,9 @@ class AutoAnnotateConfigDialog(QDialog):
         device_fields_layout.setContentsMargins(0, 0, 0, 0)
         device_fields_layout.setLabelAlignment(
             Qt.AlignLeft | Qt.AlignVCenter)
+        device_fields_layout.setRowWrapPolicy(QFormLayout.WrapLongRows)
         device_fields_layout.addRow(u'Inference device', device_container)
-        device_fields_layout.addRow(u'', self.device_status_label)
+        device_fields_layout.addRow(self.device_status_label)
 
         self.disable_button = QPushButton(u'Disable')
         self.disable_button.setObjectName(u'disableButton')
@@ -437,7 +466,7 @@ class AutoAnnotateConfigDialog(QDialog):
         layout.addWidget(title_label)
         layout.addWidget(mode_label)
         layout.addLayout(mode_layout)
-        layout.addWidget(self.mode_stack)
+        layout.addWidget(self.mode_scroll_area, 1)
         layout.addLayout(device_fields_layout)
         layout.addSpacing(6)
         layout.addLayout(buttons_layout)
@@ -493,6 +522,95 @@ class AutoAnnotateConfigDialog(QDialog):
         index = self.device_combo.findData(device)
         if index >= 0:
             self.device_combo.setCurrentIndex(index)
+
+    def _schedule_wrapped_label_heights(self):
+        """Coalesce height-for-width fixes after Qt has assigned widths."""
+        if self._wrapped_height_update_pending:
+            return
+        self._wrapped_height_update_pending = True
+        QTimer.singleShot(0, self._update_wrapped_label_heights)
+
+    def _update_wrapped_label_heights(self):
+        """Prevent word-wrapped labels being clipped inside QStackedWidget.
+
+        QStackedWidget/QFormLayout can retain a label's ideal-width height
+        after the dialog is narrowed by DPI or screen constraints.  Explicitly
+        applying each label's height-for-current-width keeps following rows
+        below all visible text; the surrounding scroll area handles screens
+        that cannot fit the resulting page.
+        """
+        self._wrapped_height_update_pending = False
+        labels = (
+            self.custom_model_trust_label,
+            self.custom_model_summary_label,
+            self.custom_model_error_label,
+            self.device_status_label,
+        )
+        changed = False
+        for label in labels:
+            if not label.isVisible():
+                continue
+            width = max(1, label.width())
+            previous_minimum = label.minimumHeight()
+            # QLabel.heightForWidth() includes its current minimum height.
+            # Measure from the natural baseline so repeated layout passes do
+            # not add the safety padding over and over.
+            label.setMinimumHeight(0)
+            required_height = label.heightForWidth(width)
+            if required_height < 0:
+                required_height = label.sizeHint().height()
+            required_height = max(
+                label.fontMetrics().lineSpacing(), required_height + 2)
+            label.setMinimumHeight(required_height)
+            if previous_minimum != required_height:
+                changed = True
+
+        current_page = self.mode_stack.currentWidget()
+        stack_height_changed = False
+        if current_page is not None:
+            page_height = max(
+                current_page.sizeHint().height(),
+                current_page.minimumSizeHint().height())
+            page_width = max(
+                1, self.mode_scroll_area.viewport().width())
+            if current_page.hasHeightForWidth():
+                page_height = max(
+                    page_height,
+                    current_page.heightForWidth(page_width))
+            target_height = max(
+                self.mode_scroll_area.viewport().height(), page_height)
+            if (self.mode_stack.minimumHeight() != target_height or
+                    self.mode_stack.maximumHeight() != target_height):
+                self.mode_stack.setMinimumHeight(target_height)
+                self.mode_stack.setMaximumHeight(target_height)
+                stack_height_changed = True
+
+        if changed or stack_height_changed:
+            self.zero_shot_page.updateGeometry()
+            self.custom_model_page.updateGeometry()
+            self.mode_stack.updateGeometry()
+            self.mode_scroll_area.widget().updateGeometry()
+            if self.layout() is not None:
+                self.layout().activate()
+        if stack_height_changed:
+            # A newly visible vertical scrollbar narrows wrapped labels.
+            # Recalculate once more after Qt has assigned the final viewport.
+            self._schedule_wrapped_label_heights()
+
+    def showEvent(self, event):
+        super(AutoAnnotateConfigDialog, self).showEvent(event)
+        desktop = QApplication.desktop()
+        available = desktop.availableGeometry(self)
+        width = min(760, max(560, int(available.width() * 0.92)))
+        height = min(680, max(520, int(available.height() * 0.80)))
+        height = min(height, max(420, int(available.height() * 0.92)))
+        self.resize(width, height)
+        self._schedule_wrapped_label_heights()
+
+    def resizeEvent(self, event):
+        super(AutoAnnotateConfigDialog, self).resizeEvent(event)
+        if hasattr(self, 'custom_model_summary_label'):
+            self._schedule_wrapped_label_heights()
 
     def refresh_compute_environment(self, force=False,
                                     requested_device=None):
@@ -572,6 +690,7 @@ class AutoAnnotateConfigDialog(QDialog):
             self.gpu_setup_button.setVisible(False)
             self.device_status_label.setText(
                 u'Checking GPU environment…')
+            self._schedule_wrapped_label_heights()
             return
 
         if not isinstance(self._compute_environment, dict):
@@ -581,6 +700,7 @@ class AutoAnnotateConfigDialog(QDialog):
             self.gpu_setup_button.setVisible(False)
             self.device_status_label.setText(
                 u'GPU availability is checked when this dialog opens.')
+            self._schedule_wrapped_label_heights()
             return
 
         gpu_ready = self._gpu_ready_for_current_mode()
@@ -623,6 +743,7 @@ class AutoAnnotateConfigDialog(QDialog):
             self.device_status_label.setText(status)
 
         self.gpu_setup_button.setVisible(bool(self._gpu_setup_command))
+        self._schedule_wrapped_label_heights()
 
     def copy_gpu_setup_command(self, _checked=False):
         """Copy setup instructions; never mutate the live environment."""
@@ -631,6 +752,7 @@ class AutoAnnotateConfigDialog(QDialog):
         QApplication.clipboard().setText(self._gpu_setup_command)
         self.device_status_label.setText(
             u'GPU setup command copied. Close labelimgx before running it.')
+        self._schedule_wrapped_label_heights()
 
     def _device_selected_by_user(self, _value=None):
         self._pending_device_restore = None
@@ -656,6 +778,7 @@ class AutoAnnotateConfigDialog(QDialog):
                 u'Select a trusted Ultralytics YOLO .pt model.')
         self._update_configuration_buttons()
         self._update_device_controls()
+        self._schedule_wrapped_label_heights()
 
     def _update_configuration_buttons(self):
         valid = (self.current_mode() == MODE_ZERO_SHOT or
@@ -701,7 +824,9 @@ class AutoAnnotateConfigDialog(QDialog):
 
     def _clear_custom_model_error(self):
         self.custom_model_error_label.clear()
+        self.custom_model_error_label.setToolTip(u'')
         self.custom_model_error_label.setVisible(False)
+        self._schedule_wrapped_label_heights()
 
     def _show_custom_model_error(self, message):
         self._custom_model_valid = False
@@ -711,9 +836,12 @@ class AutoAnnotateConfigDialog(QDialog):
         self.custom_model_classes_edit.clear()
         self.custom_model_classes_edit.setToolTip(u'')
         self.custom_model_summary_label.setText(u'Model unavailable.')
-        self.custom_model_error_label.setText(_as_text(message))
+        message = _as_text(message)
+        self.custom_model_error_label.setText(message)
+        self.custom_model_error_label.setToolTip(message)
         self.custom_model_error_label.setVisible(True)
         self._update_configuration_buttons()
+        self._schedule_wrapped_label_heights()
 
     def _inspect_custom_model(self):
         model_path = _as_text(self.custom_model_path_edit.text()).strip()
@@ -810,6 +938,7 @@ class AutoAnnotateConfigDialog(QDialog):
         self._custom_model_info = dict(info)
         self._clear_custom_model_error()
         self._update_configuration_buttons()
+        self._schedule_wrapped_label_heights()
         return True
 
     def prepare(self, params, configured, fallback_classes):

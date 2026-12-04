@@ -1,6 +1,17 @@
 History
 =======
 
+1.8.6.post27
+------------
+
+* Made the AI Pre-annotator Configuration dialog responsive to screen size,
+  font scaling, and long model or GPU diagnostics. Wrapped content now receives
+  its full height instead of being clipped by following controls.
+* Added a vertically scrollable configuration area while keeping inference
+  device controls and the Cancel, Batch Annotate, and Apply actions visible.
+  Long hint and error rows use the full dialog width, without a horizontal
+  scrollbar.
+
 1.8.6.post26
 ------------
 

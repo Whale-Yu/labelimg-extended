@@ -4,8 +4,9 @@ import threading
 import time
 from unittest import TestCase, mock
 
-from PyQt5.QtCore import QEventLoop, QTimer, Qt
-from PyQt5.QtWidgets import QApplication, QDialog
+from PyQt5.QtCore import QEventLoop, QPoint, QTimer, Qt
+from PyQt5.QtGui import QFont
+from PyQt5.QtWidgets import QApplication, QDialog, QWidget
 
 from libs.auto_annotate_panel import (
     BATCH_RESULT, DEVICE_CPU, DEVICE_CUDA, DISABLE_RESULT,
@@ -87,6 +88,128 @@ class TestAutoAnnotateConfigDialog(TestCase):
             self.dialog.custom_model_page)
         self.assertFalse(self.dialog.apply_button.isEnabled())
         self.assertFalse(self.dialog.batch_button.isEnabled())
+
+    def _use_large_dialog_font(self):
+        font = QFont(self.dialog.font())
+        font.setPointSize(max(14, font.pointSize()))
+        self.dialog.setFont(font)
+        for widget in self.dialog.findChildren(QWidget):
+            widget.setFont(font)
+
+    def _show_dialog_at(self, width, height):
+        self.dialog.show()
+        self.app.processEvents()
+        self.dialog.resize(width, height)
+        self.app.processEvents()
+        self.app.processEvents()
+
+    def assert_wrapped_label_fits(self, label):
+        required_height = label.heightForWidth(label.width())
+        self.assertGreater(required_height, 0)
+        self.assertGreaterEqual(
+            label.height() + 2, required_height,
+            '{} is {}px high but needs {}px for its wrapped text'.format(
+                label.objectName() or label.__class__.__name__,
+                label.height(), required_height))
+
+    def test_custom_model_error_is_not_clipped_at_large_font(self):
+        self._use_large_dialog_font()
+        self.dialog.custom_model_button.click()
+        message = (
+            'Select a trusted local Ultralytics YOLO .pt model. This '
+            'deliberately long explanation must remain fully readable '
+            'without being covered by the confidence threshold row.')
+        self.dialog._show_custom_model_error(message)
+        self._show_dialog_at(560, 600)
+
+        error_label = self.dialog.custom_model_error_label
+        self.assertTrue(error_label.isVisible())
+        self.assertEqual(error_label.toolTip(), message)
+        self.assert_wrapped_label_fits(error_label)
+        error_bottom = error_label.mapTo(
+            self.dialog, QPoint(0, error_label.height())).y()
+        confidence_top = self.dialog.confidence_threshold_spin.mapTo(
+            self.dialog, QPoint(0, 0)).y()
+        self.assertLessEqual(error_bottom, confidence_top)
+        self.assertEqual(
+            self.dialog.mode_scroll_area.horizontalScrollBar().maximum(), 0)
+
+    def test_custom_model_summary_is_not_clipped_at_large_font(self):
+        self._use_large_dialog_font()
+        self.dialog.custom_model_button.click()
+        self.dialog.custom_model_summary_label.setText(
+            'YOLO detect · 80 classes · stride 32 · checkpoint 8.4.107 · '
+            'Input Auto (model metadata: 320 × 320) · exact-name mapping')
+        self.dialog._clear_custom_model_error()
+        self._show_dialog_at(560, 600)
+
+        self.assert_wrapped_label_fits(
+            self.dialog.custom_model_summary_label)
+
+    def test_long_model_path_and_gpu_name_remain_accessible(self):
+        long_path = os.path.join(
+            self.temp_dir.name,
+            'very-long-project-name-' * 5,
+            'trained-custom-detector.pt')
+        self.dialog.set_custom_model_path(long_path, validate=False)
+        normalized_path = os.path.abspath(long_path)
+        self.assertEqual(self.dialog.custom_model_path_edit.text(),
+                         normalized_path)
+        self.assertEqual(self.dialog.custom_model_path_edit.toolTip(),
+                         normalized_path)
+
+        self._use_large_dialog_font()
+        self.dialog._compute_environment = {
+            'cuda_ready': True,
+            'custom_yolo_cuda_ready': True,
+            'nvidia_gpu_detected': True,
+            'gpu_name': (
+                'NVIDIA GeForce RTX 5060 Laptop GPU with a very long '
+                'vendor-specific adapter suffix'),
+        }
+        self.dialog._update_device_controls()
+        self._show_dialog_at(560, 600)
+
+        self.assertIn(
+            'RTX 5060', self.dialog.device_status_label.text())
+        self.assert_wrapped_label_fits(
+            self.dialog.device_status_label)
+
+    def test_footer_actions_remain_visible_in_short_dialog(self):
+        self._use_large_dialog_font()
+        self.dialog.custom_model_button.click()
+        self.dialog._show_custom_model_error(
+            'A long model diagnostic must scroll inside the configuration '
+            'area while the footer actions remain available. ' * 3)
+        self._show_dialog_at(560, 420)
+
+        self.assertGreater(
+            self.dialog.mode_scroll_area.verticalScrollBar().maximum(), 0)
+        for button in (self.dialog.cancel_button,
+                       self.dialog.batch_button,
+                       self.dialog.apply_button):
+            button_bottom = button.mapTo(
+                self.dialog, QPoint(0, button.height())).y()
+            self.assertLessEqual(button_bottom, self.dialog.height())
+
+    def test_wrapped_label_height_is_stable_across_layout_passes(self):
+        self._use_large_dialog_font()
+        self.dialog.custom_model_button.click()
+        self.dialog._show_custom_model_error('Long diagnostic. ' * 20)
+        self._show_dialog_at(560, 600)
+
+        error_label = self.dialog.custom_model_error_label
+        long_height = error_label.minimumHeight()
+        stack_height = self.dialog.mode_stack.height()
+        for _index in range(25):
+            self.dialog._update_wrapped_label_heights()
+        self.assertEqual(error_label.minimumHeight(), long_height)
+        self.assertEqual(self.dialog.mode_stack.height(), stack_height)
+
+        self.dialog._show_custom_model_error('Short error.')
+        self.app.processEvents()
+        self.app.processEvents()
+        self.assertLess(error_label.minimumHeight(), long_height)
 
     def test_constructor_defers_compute_environment_detection(self):
         self.detect_compute_environment.assert_not_called()

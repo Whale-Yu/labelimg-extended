@@ -244,13 +244,13 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post26``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post27``
 instead of ``main`` once the tag has been published.
 
 To install the tagged app and Custom YOLO runtime together (after installing a
 matching torch/torchvision pair), use::
 
-    python -m pip install "labelimg-extended[custom-yolo] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post26"
+    python -m pip install "labelimg-extended[custom-yolo] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post27"
 
 The project is based on the archived `HumanSignal/labelImg
 <https://github.com/HumanSignal/labelImg>`_ repository and retains its MIT
