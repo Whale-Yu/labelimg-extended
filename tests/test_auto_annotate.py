@@ -145,6 +145,32 @@ class TestAutoAnnotateWorker(TestCase):
         self.assertEqual(finished, [[DETECTIONS[0]]])
         self.assertEqual(failures, [])
 
+    def test_yolo_world_routes_prompts_thresholds_and_device(self):
+        worker = AutoAnnotateWorker(
+            'image.jpg', ['drone', 'bird'], model='yolov8s-worldv2',
+            box_threshold=0.41, text_threshold=0.22,
+            iou_threshold=0.58, device='cuda')
+        statuses = []
+        finished = []
+        worker.status.connect(statuses.append)
+        worker.finished.connect(finished.append)
+
+        with mock.patch(
+                'libs.auto_annotate._load_model',
+                return_value=None) as load_model, mock.patch(
+                    'libs.auto_annotate.detect_objects',
+                    return_value=[DETECTIONS[0]]) as detect:
+            worker.run()
+
+        load_model.assert_called_once_with(
+            'yolov8s-worldv2', device='cuda')
+        detect.assert_called_once_with(
+            'image.jpg', ['drone', 'bird'], box_threshold=0.41,
+            text_threshold=0.22, model='yolov8s-worldv2', device='cuda',
+            iou_threshold=0.58)
+        self.assertIn('YOLO-World', statuses[0])
+        self.assertEqual(finished, [[DETECTIONS[0]]])
+
 
 class TestBatchAutoAnnotateWorker(TestCase):
 
@@ -471,6 +497,20 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertEqual(
             [shape.label for shape in self.win.canvas.shapes],
             ['Fixed_Wing_UAV'])
+
+    def test_main_window_accepts_yolo_world_configuration(self):
+        params = dict(self.auto_params)
+        params.update({
+            'model': 'yolov8x-worldv2',
+            'iou_threshold': 0.58,
+            'device': 'cuda',
+        })
+
+        self.assertTrue(self.win.apply_auto_annotate_config(params))
+        self.assertEqual(
+            self.win.auto_annotate_params['model'], 'yolov8x-worldv2')
+        self.assertEqual(self.win.auto_annotate_params['iou_threshold'], 0.58)
+        self.assertEqual(self.win.auto_annotate_params['device'], 'cuda')
 
     def test_main_window_routes_custom_yolo_batch_config(self):
         params = self._custom_params()

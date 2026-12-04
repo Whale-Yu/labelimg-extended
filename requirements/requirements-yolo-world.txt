@@ -1,0 +1,10 @@
+# Optional runtime for official Ultralytics YOLO-World checkpoints.
+# Install with:
+#   python -m pip install -r requirements/requirements-yolo-world.txt
+#
+# CLIP is declared explicitly and pinned so Ultralytics never tries to modify
+# the active LabelImg environment automatically when set_classes() is called.
+# The first custom vocabulary also downloads the CLIP ViT-B/32 weights.
+
+ultralytics>=8.3.185,<9
+clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40

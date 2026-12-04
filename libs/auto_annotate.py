@@ -24,7 +24,7 @@ except ImportError:
 from libs.shape import Shape
 from libs.zero_shot_detector import (
     DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD, ZeroShotDetectorError,
-    _load_model, detect_objects)
+    _load_model, detect_objects, is_yolo_world_model)
 from libs.custom_yolo_detector import (
     DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_IOU_THRESHOLD,
     CustomYoloDetectorError, _load_model as _load_custom_yolo_model)
@@ -87,7 +87,11 @@ class AutoAnnotateWorker(QObject):
                     device=self.device)
             else:
                 self.status.emit(
-                    u'Loading zero-shot model (first run downloads weights)…')
+                    u'Loading YOLO-World model '
+                    u'(first run downloads weights)…'
+                    if is_yolo_world_model(self.model) else
+                    u'Loading Grounding DINO model '
+                    u'(first run downloads weights)…')
                 _load_model(self.model, device=self.device)
                 detector = None
             if self._cancel_requested:
@@ -102,7 +106,8 @@ class AutoAnnotateWorker(QObject):
                     box_threshold=self.box_threshold,
                     text_threshold=self.text_threshold,
                     model=self.model,
-                    device=self.device)
+                    device=self.device,
+                    iou_threshold=self.iou_threshold)
             if self._cancel_requested:
                 self.cancelled.emit()
                 return
@@ -226,7 +231,9 @@ class BatchAutoAnnotateWorker(QObject):
                         'The custom YOLO model has no readable classes.')
             else:
                 self.status.emit(
-                    u'Loading zero-shot model for batch annotation…')
+                    u'Loading YOLO-World model for batch annotation…'
+                    if is_yolo_world_model(self.model) else
+                    u'Loading Grounding DINO model for batch annotation…')
                 _load_model(self.model, device=self.device)
             from PIL import Image
         except (ZeroShotDetectorError, CustomYoloDetectorError) as error:
@@ -276,7 +283,8 @@ class BatchAutoAnnotateWorker(QObject):
                         box_threshold=self.box_threshold,
                         text_threshold=self.text_threshold,
                         model=self.model,
-                        device=self.device)
+                        device=self.device,
+                        iou_threshold=self.iou_threshold)
                 with Image.open(image_path) as image:
                     image_size = image.size
                 self._write_yolo(

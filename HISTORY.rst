@@ -1,6 +1,20 @@
 History
 =======
 
+1.8.6.post28
+------------
+
+* Added all eight official YOLOv8s/m/l/x-World and WorldV2 checkpoints to
+  Zero-shot Detection alongside Grounding DINO tiny/base. YOLO-World uses the
+  requested class vocabulary through Ultralytics ``YOLOWorld.set_classes()``
+  instead of merely filtering a checkpoint's existing class names.
+* Added backend-specific confidence/IoU controls, CPU/GPU readiness checks,
+  prompt-embedding reuse, and the same single-image and batch AI Pending review
+  flow for YOLO-World.
+* Put both YOLO-World and CLIP weights in a bounded labelimgx model cache,
+  declared the pinned CLIP runtime explicitly, and disabled Ultralytics runtime
+  auto-install so inference never modifies the active Python environment.
+
 1.8.6.post27
 ------------
 

@@ -19,6 +19,7 @@ DEVICE_CPU = 'cpu'
 DEVICE_CUDA = 'cuda'
 MODE_ZERO_SHOT = 'zero_shot'
 MODE_CUSTOM_YOLO = 'custom_yolo'
+MODE_YOLO_WORLD = 'yolo_world'
 PYTORCH_INSTALL_GUIDE_URL = 'https://pytorch.org/get-started/locally/'
 # Known PyTorch wheel channels, newest first.  A driver can run wheels built
 # for an older CUDA runtime, so driver 13.1 safely selects cu130 instead of
@@ -207,9 +208,11 @@ def detect_compute_environment():
         'setup_available': False,
         'zero_shot_setup_available': False,
         'custom_yolo_setup_available': False,
+        'yolo_world_setup_available': False,
         'setup_available_by_mode': {
             MODE_ZERO_SHOT: False,
             MODE_CUSTOM_YOLO: False,
+            MODE_YOLO_WORLD: False,
         },
         'setup_note': (
             'Close labelimgx before running the copied command. Verify the '
@@ -278,7 +281,7 @@ def detect_compute_environment():
 
 def is_gpu_ready(environment, mode=MODE_ZERO_SHOT):
     """Return whether ``mode`` can safely run on the configured CUDA device."""
-    if mode == MODE_CUSTOM_YOLO:
+    if mode in (MODE_CUSTOM_YOLO, MODE_YOLO_WORLD):
         return bool(environment.get('custom_yolo_cuda_ready'))
     return bool(environment.get('cuda_ready'))
 
@@ -344,7 +347,8 @@ def _compatible_torchvision_version(torch_version):
 
 def gpu_setup_available(environment, mode=MODE_ZERO_SHOT):
     """Return whether a safe copy-only command can be generated for mode."""
-    mode = MODE_CUSTOM_YOLO if mode == MODE_CUSTOM_YOLO else MODE_ZERO_SHOT
+    mode = (mode if mode in (MODE_CUSTOM_YOLO, MODE_YOLO_WORLD)
+            else MODE_ZERO_SHOT)
     if is_gpu_ready(environment, mode):
         return False
     if not environment.get('nvidia_gpu_detected'):
@@ -357,7 +361,7 @@ def gpu_setup_available(environment, mode=MODE_ZERO_SHOT):
         # may be repaired only when its exact torch-compatible release is
         # known; installing the latest torchvision is unsafe.
         return bool(
-            mode == MODE_CUSTOM_YOLO and
+            mode in (MODE_CUSTOM_YOLO, MODE_YOLO_WORLD) and
             _compatible_torchvision_version(
                 environment.get('torch_version')))
     # A CUDA-enabled torch that cannot see the GPU normally indicates a driver
@@ -376,10 +380,13 @@ def _with_setup_availability(environment):
         MODE_ZERO_SHOT: gpu_setup_available(environment, MODE_ZERO_SHOT),
         MODE_CUSTOM_YOLO: gpu_setup_available(
             environment, MODE_CUSTOM_YOLO),
+        MODE_YOLO_WORLD: gpu_setup_available(
+            environment, MODE_YOLO_WORLD),
     }
     environment['setup_available_by_mode'] = by_mode
     environment['zero_shot_setup_available'] = by_mode[MODE_ZERO_SHOT]
     environment['custom_yolo_setup_available'] = by_mode[MODE_CUSTOM_YOLO]
+    environment['yolo_world_setup_available'] = by_mode[MODE_YOLO_WORLD]
     # Backward-compatible field follows the default build command mode.
     environment['setup_available'] = by_mode[MODE_ZERO_SHOT]
     if (environment.get('cuda_ready') and
@@ -412,7 +419,8 @@ def build_gpu_setup_command(environment, mode=MODE_ZERO_SHOT):
     found, or a CUDA wheel index could not be inferred safely.  Callers should
     then offer ``guide_url`` instead of guessing.
     """
-    mode = MODE_CUSTOM_YOLO if mode == MODE_CUSTOM_YOLO else MODE_ZERO_SHOT
+    mode = (mode if mode in (MODE_CUSTOM_YOLO, MODE_YOLO_WORLD)
+            else MODE_ZERO_SHOT)
     if not gpu_setup_available(environment, mode):
         return ''
     cuda_tag = _cuda_wheel_tag(environment)
@@ -446,6 +454,11 @@ def build_gpu_setup_command(environment, mode=MODE_ZERO_SHOT):
     if mode == MODE_CUSTOM_YOLO:
         commands.append(_python_command([
             '-m', 'pip', 'install', '"ultralytics>=8.3.185,<9"']))
+    elif mode == MODE_YOLO_WORLD:
+        commands.append(_python_command([
+            '-m', 'pip', 'install', '"ultralytics>=8.3.185,<9"',
+            '"clip @ git+https://github.com/ultralytics/CLIP.git@'
+            '7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40"']))
     else:
         commands.append(_python_command([
             '-m', 'pip', 'install', '"transformers==4.41.2"', 'pillow']))

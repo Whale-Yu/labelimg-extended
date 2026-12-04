@@ -16,19 +16,45 @@ loads the same model weights through HuggingFace ``transformers``
 with plain pip and also runs on CPU.
 """
 
+import importlib
 import importlib.util
 import inspect
+import math
 import os
 import shutil
+import sys
 import threading
 from collections import OrderedDict
+from pathlib import Path
 
-# Model weights on the HuggingFace hub. The first run downloads them
-# into the local HF cache (~/.cache/huggingface by default).
-ZERO_SHOT_MODELS = {
+# Grounding DINO weights are downloaded into the normal HuggingFace cache.
+GROUNDING_DINO_MODELS = {
     'tiny': 'IDEA-Research/grounding-dino-tiny',
     'base': 'IDEA-Research/grounding-dino-base',
 }
+
+# Ultralytics publishes these migrated YOLO-World weights in its official
+# assets release. They are cached outside the user's dataset directory.
+YOLO_WORLD_MODELS = {
+    'yolov8s-world': 'yolov8s-world.pt',
+    'yolov8s-worldv2': 'yolov8s-worldv2.pt',
+    'yolov8m-world': 'yolov8m-world.pt',
+    'yolov8m-worldv2': 'yolov8m-worldv2.pt',
+    'yolov8l-world': 'yolov8l-world.pt',
+    'yolov8l-worldv2': 'yolov8l-worldv2.pt',
+    'yolov8x-world': 'yolov8x-world.pt',
+    'yolov8x-worldv2': 'yolov8x-worldv2.pt',
+}
+YOLO_WORLD_RELEASE = 'v8.4.0'
+ZERO_SHOT_MODEL_ORDER = (
+    'tiny', 'base',
+    'yolov8s-world', 'yolov8s-worldv2',
+    'yolov8m-world', 'yolov8m-worldv2',
+    'yolov8l-world', 'yolov8l-worldv2',
+    'yolov8x-world', 'yolov8x-worldv2',
+)
+ZERO_SHOT_MODELS = dict(GROUNDING_DINO_MODELS)
+ZERO_SHOT_MODELS.update(YOLO_WORLD_MODELS)
 DEFAULT_MODEL = 'tiny'
 
 # VisioFirm defaults to box_threshold=0.2 / text_threshold=0.3. HF
@@ -37,16 +63,25 @@ DEFAULT_MODEL = 'tiny'
 # tune both thresholds in the panel.
 DEFAULT_BOX_THRESHOLD = 0.35
 DEFAULT_TEXT_THRESHOLD = 0.25
+DEFAULT_YOLO_WORLD_IOU_THRESHOLD = 0.70
 
 # VisioFirm sends at most 10 prompts per caption ("a cat . a dog .").
 CAPTION_BATCH_SIZE = 10
 
-_REQUIRED_PACKAGES = ('torch', 'transformers', 'PIL')
+_GROUNDING_REQUIRED_PACKAGES = ('torch', 'transformers', 'PIL')
+_YOLO_WORLD_REQUIRED_PACKAGES = ('torch', 'ultralytics', 'clip')
 
 _INSTALL_HINT = (
     'Auto annotation needs the optional zero-shot detection '
     'dependencies. Install them with:\n'
     '    python -m pip install torch "transformers==4.41.2" pillow'
+)
+_YOLO_WORLD_INSTALL_HINT = (
+    'YOLO-World annotation needs the optional Ultralytics and CLIP runtimes. '
+    'Install it with:\n'
+    '    python -m pip install "ultralytics>=8.3.185,<9" '
+    '"clip @ git+https://github.com/ultralytics/CLIP.git@'
+    '7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40"'
 )
 
 _MODEL_CACHE_LIMIT = 2
@@ -93,6 +128,19 @@ def _store_cached_model(cache_key, cached):
         evicted = _MODEL_CACHE.pop(stale_key)
         del evicted
 
+    # YOLO-World checkpoints range from small to very large. Keeping two
+    # different World models resident can exhaust RAM/VRAM merely because the
+    # user compared model sizes, so retain at most one World checkpoint while
+    # still allowing one Grounding DINO model alongside it.
+    if cached.get('backend') == 'yolo_world':
+        world_keys = [
+            key for key, value in _MODEL_CACHE.items()
+            if key != cache_key and value.get('backend') == 'yolo_world'
+        ]
+        for world_key in world_keys:
+            evicted = _MODEL_CACHE.pop(world_key)
+            del evicted
+
     _MODEL_CACHE[cache_key] = cached
     _MODEL_CACHE.move_to_end(cache_key)
     while len(_MODEL_CACHE) > _MODEL_CACHE_LIMIT:
@@ -100,13 +148,80 @@ def _store_cached_model(cache_key, cached):
         del evicted
 
 
-def missing_dependencies():
-    """Return the list of required third-party packages not installed."""
+def is_yolo_world_model(model_key):
+    """Return whether ``model_key`` selects an Ultralytics World model."""
+    return model_key in YOLO_WORLD_MODELS
+
+
+def missing_dependencies(model_key=None):
+    """Return missing packages for one zero-shot backend.
+
+    The no-argument form remains the Grounding DINO compatibility check used
+    by older callers and tests.
+    """
+    packages = (_YOLO_WORLD_REQUIRED_PACKAGES
+                if is_yolo_world_model(model_key)
+                else _GROUNDING_REQUIRED_PACKAGES)
     missing = []
-    for package in _REQUIRED_PACKAGES:
+    for package in packages:
         if importlib.util.find_spec(package) is None:
             missing.append(package)
     return missing
+
+
+def _disable_ultralytics_autoinstall():
+    """Prevent detector inference from modifying the running environment."""
+    os.environ['YOLO_AUTOINSTALL'] = 'False'
+    # Ultralytics snapshots this setting into module globals at import time.
+    # Update already-imported copies as well as the environment variable so a
+    # Custom YOLO run before YOLO-World cannot leave auto-install enabled.
+    for module_name in ('ultralytics.utils', 'ultralytics.utils.checks'):
+        module = sys.modules.get(module_name)
+        if module is not None and hasattr(module, 'AUTOINSTALL'):
+            module.AUTOINSTALL = False
+
+
+def _yolo_world_cache_dir():
+    """Return the managed cache directory for downloaded World weights."""
+    override = os.environ.get('LABELIMGX_MODEL_CACHE', '').strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    if os.name == 'nt':
+        base = os.environ.get('LOCALAPPDATA', '').strip()
+        if not base:
+            base = os.path.join(os.path.expanduser('~'), 'AppData', 'Local')
+        return os.path.join(base, 'labelimgx', 'models', 'yolo-world')
+    if sys.platform == 'darwin':
+        return os.path.join(
+            os.path.expanduser('~'), 'Library', 'Caches', 'labelimgx',
+            'models', 'yolo-world')
+    base = os.environ.get('XDG_CACHE_HOME', '').strip()
+    if not base:
+        base = os.path.join(os.path.expanduser('~'), '.cache')
+    return os.path.join(base, 'labelimgx', 'models', 'yolo-world')
+
+
+def _configure_yolo_world_cache():
+    """Route Ultralytics text weights into the managed labelimgx cache."""
+    cache_root = Path(_yolo_world_cache_dir())
+    # ``ultralytics.nn.text_model`` snapshots WEIGHTS_DIR when first imported,
+    # then appends ``clip``. Configure both the source constant and an already
+    # imported text module so launch order cannot redirect CLIP into cwd.
+    for module_name in ('ultralytics.utils', 'ultralytics.nn.text_model'):
+        module = sys.modules.get(module_name)
+        if module is not None and hasattr(module, 'WEIGHTS_DIR'):
+            module.WEIGHTS_DIR = cache_root
+    return os.path.join(str(cache_root), 'clip')
+
+
+def _yolo_world_weight_path(filename):
+    """Return a safe absolute cache path for one official weight file."""
+    if (not isinstance(filename, str) or
+            os.path.basename(filename) != filename or
+            os.path.splitext(filename)[1].lower() != '.pt'):
+        raise ZeroShotDetectorError(
+            'Invalid YOLO-World weight filename: {}'.format(filename))
+    return os.path.abspath(os.path.join(_yolo_world_cache_dir(), filename))
 
 
 def _requires_pytorch_deformable_attention():
@@ -241,8 +356,123 @@ def match_class(phrase, clean_classes):
     return longest[0] if len(longest) == 1 else None
 
 
+def _resolve_yolo_world_weight(filename):
+    """Download one official weight into the managed cache when necessary."""
+    weight_path = _yolo_world_weight_path(filename)
+    if os.path.isfile(weight_path):
+        return weight_path
+    cache_dir = os.path.dirname(weight_path)
+    try:
+        if not os.path.isdir(cache_dir):
+            os.makedirs(cache_dir)
+    except OSError as error:
+        if not os.path.isdir(cache_dir):
+            raise ZeroShotDetectorError(
+                'Could not create the YOLO-World model cache {}: {}'.format(
+                    cache_dir, error))
+    try:
+        downloads = importlib.import_module('ultralytics.utils.downloads')
+        attempt_download = getattr(downloads, 'attempt_download_asset')
+        resolved = attempt_download(
+            weight_path, release=YOLO_WORLD_RELEASE)
+    except Exception as error:
+        raise ZeroShotDetectorError(
+            'Failed to download YOLO-World weight "{}" from the official '
+            'Ultralytics assets release {}: {}. Check the network or place '
+            'the file manually at {}.'.format(
+                filename, YOLO_WORLD_RELEASE, error, weight_path))
+    resolved = os.path.abspath(os.path.expanduser(str(resolved)))
+    if not os.path.isfile(resolved):
+        raise ZeroShotDetectorError(
+            'Ultralytics did not produce the expected YOLO-World weight: '
+            '{}'.format(weight_path))
+    return resolved
+
+
+def _load_yolo_world_model(model_key, filename, device):
+    """Load and cache an official Ultralytics YOLO-World checkpoint."""
+    cache_key = (model_key, device)
+    with _MODEL_CACHE_LOCK:
+        cached = _MODEL_CACHE.get(cache_key)
+        if cached is not None:
+            _MODEL_CACHE.move_to_end(cache_key)
+            return cached
+        missing = missing_dependencies(model_key)
+        if missing:
+            raise ZeroShotDetectorError(
+                'Missing Python package(s): {}. {}'.format(
+                    ', '.join(missing), _YOLO_WORLD_INSTALL_HINT))
+        try:
+            torch = importlib.import_module('torch')
+        except Exception as error:
+            raise ZeroShotDetectorError(
+                'Failed to import PyTorch for YOLO-World ({}). {}'.format(
+                    error, _YOLO_WORLD_INSTALL_HINT))
+        if device == 'cuda' and not torch.cuda.is_available():
+            raise ZeroShotDetectorError(
+                'GPU inference was selected, but PyTorch cannot access a '
+                'CUDA GPU. Select CPU or install matching CUDA torch and '
+                'torchvision builds, then restart labelimgx.')
+        try:
+            clip_runtime = importlib.import_module('clip')
+        except Exception as error:
+            raise ZeroShotDetectorError(
+                'The Ultralytics CLIP runtime could not be imported ({}). '
+                '{}'.format(error, _YOLO_WORLD_INSTALL_HINT))
+        if (not callable(getattr(clip_runtime, 'load', None)) or
+                not callable(getattr(clip_runtime, 'tokenize', None))):
+            raise ZeroShotDetectorError(
+                'The installed "clip" module is not the Ultralytics CLIP '
+                'runtime required by YOLO-World. {}'.format(
+                    _YOLO_WORLD_INSTALL_HINT))
+        _disable_ultralytics_autoinstall()
+        try:
+            ultralytics = importlib.import_module('ultralytics')
+        except Exception as error:
+            raise ZeroShotDetectorError(
+                'Failed to import the Ultralytics YOLO-World runtime ({}). '
+                '{}'.format(error, _YOLO_WORLD_INSTALL_HINT))
+        _disable_ultralytics_autoinstall()
+        _configure_yolo_world_cache()
+        yolo_world_class = getattr(ultralytics, 'YOLOWorld', None)
+        if yolo_world_class is None:
+            raise ZeroShotDetectorError(
+                'The installed Ultralytics package does not provide '
+                'YOLOWorld. '
+                'Upgrade it with: python -m pip install '
+                '"ultralytics>=8.3.185,<9"')
+        weight_path = _resolve_yolo_world_weight(filename)
+        try:
+            # ``YOLO`` loads ordinary detection models but does not expose
+            # ``set_classes``. The dedicated ``YOLOWorld`` wrapper is required
+            # for arbitrary text vocabularies.
+            model = yolo_world_class(weight_path)
+        except Exception as error:
+            raise ZeroShotDetectorError(
+                'Could not load YOLO-World model {}: {}'.format(
+                    weight_path, error))
+        if not callable(getattr(model, 'set_classes', None)):
+            raise ZeroShotDetectorError(
+                'The installed Ultralytics runtime cannot set YOLO-World '
+                'text prompts. Upgrade to "ultralytics>=8.3.185,<9".')
+        cached = {
+            'backend': 'yolo_world',
+            'model': model,
+            'model_id': filename,
+            'model_path': weight_path,
+            'device': device,
+            'torch': torch,
+            'runtime_version': str(
+                getattr(ultralytics, '__version__', 'unknown')),
+            'classes': None,
+            'inference_lock': threading.Lock(),
+        }
+        _store_cached_model(cache_key, cached)
+        return cached
+
+
 def _load_model(model_key, device='cpu'):
-    """Load (and cache) the Grounding DINO model and processor.
+    """Load and cache one Grounding DINO or YOLO-World model.
 
     Heavy imports happen here so importing this module stays cheap.
     """
@@ -252,13 +482,15 @@ def _load_model(model_key, device='cpu'):
         raise ZeroShotDetectorError(
             'Unknown model "{}". Choose from: {}'.format(
                 model_key, ', '.join(sorted(ZERO_SHOT_MODELS))))
+    if is_yolo_world_model(model_key):
+        return _load_yolo_world_model(model_key, model_id, device)
     cache_key = (model_key, device)
     with _MODEL_CACHE_LOCK:
         cached = _MODEL_CACHE.get(cache_key)
         if cached is not None:
             _MODEL_CACHE.move_to_end(cache_key)
             return cached
-        missing = missing_dependencies()
+        missing = missing_dependencies(model_key)
         if missing:
             raise ZeroShotDetectorError(
                 'Missing Python package(s): {}. {}'.format(
@@ -297,6 +529,7 @@ def _load_model(model_key, device='cpu'):
                 'Could not initialize the zero-shot model on {}: {}'.format(
                     device.upper(), error))
         cached = {
+            'backend': 'grounding_dino',
             'processor': processor,
             'model': model,
             'device': torch_device,
@@ -358,10 +591,145 @@ def _run_batch(cached, image, caption, box_threshold, text_threshold):
     return boxes, scores, phrases
 
 
+def _to_list(value):
+    """Convert a tensor-like Ultralytics result value into Python data."""
+    if value is None:
+        return None
+    for method_name in ('detach', 'cpu'):
+        method = getattr(value, method_name, None)
+        if callable(method):
+            value = method()
+    tolist = getattr(value, 'tolist', None)
+    if callable(tolist):
+        value = tolist()
+    if isinstance(value, tuple):
+        value = list(value)
+    return value
+
+
+def _rows(value):
+    value = _to_list(value)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return [value]
+    if value and not isinstance(value[0], (list, tuple)):
+        return [value]
+    return [list(row) for row in value]
+
+
+def _scalars(value):
+    value = _to_list(value)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return [value]
+    return [
+        item[0] if isinstance(item, (list, tuple)) and len(item) == 1
+        else item
+        for item in value
+    ]
+
+
+def _run_yolo_world(cached, image_path, clean_classes, box_threshold,
+                    iou_threshold, image_size):
+    """Run one YOLO-World prediction with the requested text vocabulary."""
+    model = cached['model']
+    vocabulary = tuple(clean_classes)
+    inference_lock = cached.get('inference_lock')
+    if inference_lock is None:
+        inference_lock = threading.Lock()
+        cached['inference_lock'] = inference_lock
+    kwargs = {
+        'source': os.path.abspath(image_path),
+        'conf': float(box_threshold),
+        'iou': float(iou_threshold),
+        'verbose': False,
+        'device': ('cuda:0' if cached['device'] == 'cuda' else 'cpu'),
+    }
+    try:
+        # set_classes mutates model.names and its cached text embeddings. Keep
+        # the vocabulary change and prediction atomic in case a single-image
+        # and batch worker ever overlap.
+        with inference_lock:
+            if cached.get('classes') != vocabulary:
+                model.set_classes(list(vocabulary))
+                cached['classes'] = vocabulary
+            results = list(model.predict(**kwargs) or [])
+    except Exception as error:
+        error_text = str(error)
+        if 'checksum' in error_text.lower():
+            raise ZeroShotDetectorError(
+                'The downloaded CLIP vocabulary weight failed its checksum. '
+                'Retry after checking the network; Ultralytics will replace '
+                'the incomplete file in {}.'.format(
+                    _configure_yolo_world_cache()))
+        if 'torchvision::nms' in error_text and 'CUDA' in error_text:
+            raise ZeroShotDetectorError(
+                'YOLO-World cannot run CUDA NMS because torch and '
+                'torchvision were installed for different backends. Install '
+                'matching CUDA builds, then restart labelimgx.')
+        if cached.get('classes') != vocabulary:
+            detail = 'could not encode the requested classes'
+        else:
+            detail = 'inference failed for {}'.format(image_path)
+        raise ZeroShotDetectorError(
+            'YOLO-World {}: {}'.format(detail, error))
+
+    image_width, image_height = image_size
+    detections = []
+    for result in results:
+        boxes = getattr(result, 'boxes', None)
+        if boxes is None:
+            continue
+        box_rows = _rows(getattr(boxes, 'xyxy', None))
+        scores = _scalars(getattr(boxes, 'conf', None))
+        class_ids = _scalars(getattr(boxes, 'cls', None))
+        if not (len(box_rows) == len(scores) == len(class_ids)):
+            raise ZeroShotDetectorError(
+                'Ultralytics returned inconsistent YOLO-World box, score '
+                'and class counts.')
+        for row, raw_score, raw_class_id in zip(
+                box_rows, scores, class_ids):
+            if len(row) < 4:
+                continue
+            try:
+                coordinates = [float(value) for value in row[:4]]
+                score = float(raw_score)
+                class_number = float(raw_class_id)
+            except (TypeError, ValueError):
+                continue
+            if (not all(math.isfinite(value) for value in coordinates) or
+                    not math.isfinite(score) or
+                    not math.isfinite(class_number) or
+                    not class_number.is_integer()):
+                continue
+            class_id = int(class_number)
+            if class_id < 0 or class_id >= len(clean_classes):
+                raise ZeroShotDetectorError(
+                    'YOLO-World returned unknown prompt class id {}.'.format(
+                        class_id))
+            x1, y1, x2, y2 = coordinates
+            x1 = max(0.0, min(x1, image_width))
+            y1 = max(0.0, min(y1, image_height))
+            x2 = max(0.0, min(x2, image_width))
+            y2 = max(0.0, min(y2, image_height))
+            if x2 - x1 < 1.0 or y2 - y1 < 1.0:
+                continue
+            detections.append({
+                'label': clean_classes[class_id],
+                'score': max(0.0, min(score, 1.0)),
+                'box': [x1, y1, x2, y2],
+            })
+    detections.sort(key=lambda item: item['score'], reverse=True)
+    return detections
+
+
 def detect_objects(image_path, classes, box_threshold=DEFAULT_BOX_THRESHOLD,
                    text_threshold=DEFAULT_TEXT_THRESHOLD,
-                   model=DEFAULT_MODEL, device='cpu'):
-    """Detect objects on one image with Grounding DINO.
+                   model=DEFAULT_MODEL, device='cpu',
+                   iou_threshold=DEFAULT_YOLO_WORLD_IOU_THRESHOLD):
+    """Detect objects with Grounding DINO or Ultralytics YOLO-World.
 
     Returns a list of detections sorted by score (best first):
     ``[{'label': <class>, 'score': <float>, 'box': [x1, y1, x2, y2]}]``
@@ -392,6 +760,14 @@ def detect_objects(image_path, classes, box_threshold=DEFAULT_BOX_THRESHOLD,
         raise ZeroShotDetectorError(
             'Failed to open image {}: {}'.format(image_path, error))
     image_width, image_height = image.size
+
+    if cached.get('backend') == 'yolo_world':
+        close_image = getattr(image, 'close', None)
+        if callable(close_image):
+            close_image()
+        return _run_yolo_world(
+            cached, image_path, clean_classes, box_threshold,
+            iou_threshold, (image_width, image_height))
 
     detections = []
     for caption in build_captions(prompts):

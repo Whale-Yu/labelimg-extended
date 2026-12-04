@@ -20,7 +20,8 @@ except ImportError:
 
 from libs.zero_shot_detector import (
     DEFAULT_BOX_THRESHOLD, DEFAULT_MODEL, DEFAULT_TEXT_THRESHOLD,
-    ZERO_SHOT_MODELS)
+    DEFAULT_YOLO_WORLD_IOU_THRESHOLD, ZERO_SHOT_MODEL_ORDER,
+    ZERO_SHOT_MODELS, is_yolo_world_model)
 from libs.ustr import ustr
 
 try:
@@ -64,6 +65,7 @@ BATCH_RESULT = 3
 
 MODE_ZERO_SHOT = 'zero_shot'
 MODE_CUSTOM_YOLO = 'custom_yolo'
+MODE_YOLO_WORLD = 'yolo_world'
 DEVICE_CPU = 'cpu'
 DEVICE_CUDA = 'cuda'
 DEFAULT_CONFIDENCE_THRESHOLD = 0.25
@@ -72,6 +74,14 @@ DEFAULT_IOU_THRESHOLD = 0.70
 _MODEL_LABELS = {
     'tiny': 'Grounding DINO tiny (fast, default)',
     'base': 'Grounding DINO base (more accurate)',
+    'yolov8s-world': 'YOLOv8s-World (small)',
+    'yolov8s-worldv2': 'YOLOv8s-WorldV2 (small)',
+    'yolov8m-world': 'YOLOv8m-World (medium)',
+    'yolov8m-worldv2': 'YOLOv8m-WorldV2 (medium)',
+    'yolov8l-world': 'YOLOv8l-World (large)',
+    'yolov8l-worldv2': 'YOLOv8l-WorldV2 (large)',
+    'yolov8x-world': 'YOLOv8x-World (extra large)',
+    'yolov8x-worldv2': 'YOLOv8x-WorldV2 (extra large)',
 }
 
 try:
@@ -276,9 +286,12 @@ class AutoAnnotateConfigDialog(QDialog):
         self.classes_edit.textChanged.connect(self._clear_classes_error)
 
         self.model_combo = QComboBox()
-        for model_key in sorted(ZERO_SHOT_MODELS):
+        for model_key in ZERO_SHOT_MODEL_ORDER:
+            if model_key not in ZERO_SHOT_MODELS:
+                continue
             self.model_combo.addItem(
                 _MODEL_LABELS.get(model_key, model_key), model_key)
+        self.model_combo.setMaxVisibleItems(len(ZERO_SHOT_MODEL_ORDER))
 
         self.box_threshold_spin = QDoubleSpinBox()
         self.box_threshold_spin.setRange(0.05, 0.95)
@@ -292,6 +305,15 @@ class AutoAnnotateConfigDialog(QDialog):
         self.text_threshold_spin.setDecimals(2)
         self.text_threshold_spin.setValue(DEFAULT_TEXT_THRESHOLD)
 
+        self.world_iou_threshold_spin = QDoubleSpinBox()
+        self.world_iou_threshold_spin.setRange(0.05, 0.95)
+        self.world_iou_threshold_spin.setSingleStep(0.05)
+        self.world_iou_threshold_spin.setDecimals(2)
+        self.world_iou_threshold_spin.setValue(
+            DEFAULT_YOLO_WORLD_IOU_THRESHOLD)
+        self.world_iou_threshold_spin.setToolTip(
+            u'Non-maximum suppression IoU threshold for YOLO-World models')
+
         zero_fields_layout = QFormLayout()
         zero_fields_layout.setContentsMargins(0, 0, 0, 0)
         zero_fields_layout.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -304,6 +326,16 @@ class AutoAnnotateConfigDialog(QDialog):
             u'Box threshold', self.box_threshold_spin)
         zero_fields_layout.addRow(
             u'Text threshold', self.text_threshold_spin)
+        zero_fields_layout.addRow(
+            u'YOLO-World IoU', self.world_iou_threshold_spin)
+        self.box_threshold_label = zero_fields_layout.labelForField(
+            self.box_threshold_spin)
+        self.text_threshold_label = zero_fields_layout.labelForField(
+            self.text_threshold_spin)
+        self.world_iou_threshold_label = zero_fields_layout.labelForField(
+            self.world_iou_threshold_spin)
+        self.model_combo.currentIndexChanged.connect(
+            self._zero_shot_model_changed)
         self.zero_shot_page = QWidget()
         self.zero_shot_page.setSizePolicy(
             QSizePolicy.Ignored, QSizePolicy.Minimum)
@@ -470,6 +502,7 @@ class AutoAnnotateConfigDialog(QDialog):
         layout.addLayout(device_fields_layout)
         layout.addSpacing(6)
         layout.addLayout(buttons_layout)
+        self._zero_shot_model_changed()
         self._set_mode(MODE_ZERO_SHOT, validate_custom=False)
         application = QApplication.instance()
         if application is not None:
@@ -492,15 +525,55 @@ class AutoAnnotateConfigDialog(QDialog):
             return MODE_CUSTOM_YOLO
         return MODE_ZERO_SHOT
 
+    def current_zero_shot_model(self):
+        model = self.model_combo.currentData()
+        return _as_text(model).strip() or DEFAULT_MODEL
+
+    def _device_backend_mode(self):
+        """Return the dependency level needed by the selected backend."""
+        if self.current_mode() == MODE_CUSTOM_YOLO:
+            return MODE_CUSTOM_YOLO
+        if is_yolo_world_model(self.current_zero_shot_model()):
+            # Both Ultralytics backends require working torchvision NMS for
+            # CUDA, unlike Grounding DINO which only requires torch CUDA.
+            return MODE_YOLO_WORLD
+        return MODE_ZERO_SHOT
+
+    def _zero_shot_model_changed(self, _index=None):
+        world_model = is_yolo_world_model(
+            self.current_zero_shot_model())
+        self.box_threshold_label.setText(
+            u'Confidence threshold' if world_model else u'Box threshold')
+        self.text_threshold_label.setEnabled(not world_model)
+        self.text_threshold_spin.setEnabled(not world_model)
+        self.world_iou_threshold_label.setEnabled(world_model)
+        self.world_iou_threshold_spin.setEnabled(world_model)
+        if world_model:
+            self.model_combo.setToolTip(
+                u'YOLO-World uses the requested classes as text prompts. '
+                u'The first run downloads official Ultralytics weights to '
+                u'the labelimgx model cache.')
+            self.text_threshold_spin.setToolTip(
+                u'Text threshold applies only to Grounding DINO.')
+        else:
+            self.model_combo.setToolTip(
+                u'Grounding DINO uses box and text thresholds.')
+            self.text_threshold_spin.setToolTip(
+                u'Grounding DINO text matching threshold')
+        if hasattr(self, 'device_combo'):
+            self._update_device_controls()
+        self._schedule_wrapped_label_heights()
+
     def _gpu_ready_for_current_mode(self):
         environment = (self._compute_environment
                        if isinstance(self._compute_environment, dict)
                        else {})
         try:
             return bool(is_gpu_ready(
-                environment, self.current_mode()))
+                environment, self._device_backend_mode()))
         except Exception:
-            if self.current_mode() == MODE_CUSTOM_YOLO:
+            if self._device_backend_mode() in (
+                    MODE_CUSTOM_YOLO, MODE_YOLO_WORLD):
                 return bool(environment.get(
                     'custom_yolo_cuda_ready', False))
             return bool(environment.get('cuda_ready', False))
@@ -719,7 +792,7 @@ class AutoAnnotateConfigDialog(QDialog):
                 self._gpu_setup_command = _as_text(
                     build_gpu_setup_command(
                         self._compute_environment,
-                        self.current_mode())).strip()
+                        self._device_backend_mode())).strip()
             except Exception:
                 self._gpu_setup_command = u''
 
@@ -981,6 +1054,7 @@ class AutoAnnotateConfigDialog(QDialog):
             iou_threshold = DEFAULT_IOU_THRESHOLD
         self.confidence_threshold_spin.setValue(confidence_threshold)
         self.iou_threshold_spin.setValue(iou_threshold)
+        self.world_iou_threshold_spin.setValue(iou_threshold)
 
         custom_model_path = _as_text(params.get(
             'custom_model_path', u'')).strip()
@@ -998,6 +1072,9 @@ class AutoAnnotateConfigDialog(QDialog):
 
     def get_params(self):
         mode = self.current_mode()
+        world_model = (
+            mode == MODE_ZERO_SHOT and
+            is_yolo_world_model(self.current_zero_shot_model()))
         classes = (_classes_from_text(self.classes_edit.text())
                    if mode == MODE_ZERO_SHOT else
                    list(self._custom_model_classes))
@@ -1010,7 +1087,9 @@ class AutoAnnotateConfigDialog(QDialog):
             'custom_model_path': _as_text(
                 self.custom_model_path_edit.text()),
             'confidence_threshold': self.confidence_threshold_spin.value(),
-            'iou_threshold': self.iou_threshold_spin.value(),
+            'iou_threshold': (
+                self.world_iou_threshold_spin.value() if world_model else
+                self.iou_threshold_spin.value()),
             'device': self.device_combo.currentData(),
         }
 

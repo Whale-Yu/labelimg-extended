@@ -13,6 +13,9 @@ NAME = 'labelimg-extended'
 # Python 3.6. Keep package metadata aligned with the actual runtime contract.
 REQUIRES_PYTHON = '>=3.6'
 REQUIRED_DEP = ['pyqt5', 'lxml']
+ULTRALYTICS_CLIP = (
+    'clip @ git+https://github.com/ultralytics/CLIP.git@'
+    '7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40')
 about = {}
 
 with open(os.path.join(here, 'libs', '__init__.py')) as f:
@@ -110,9 +113,15 @@ setup(
         # Trusted local Ultralytics YOLO ``.pt`` detection models.  Keep this
         # optional because the runtime is substantially larger than LabelImg.
         'custom-yolo': ['ultralytics>=8.3.185,<9'],
+        # Official YOLO-World checkpoints need Ultralytics' CLIP fork to
+        # encode arbitrary class prompts. Declare it explicitly so the GUI
+        # never triggers Ultralytics' runtime auto-installer.
+        'yolo-world': [
+            'ultralytics>=8.3.185,<9', ULTRALYTICS_CLIP,
+        ],
         'all-auto-annotate': [
             'torch', 'transformers==4.41.2', 'pillow',
-            'ultralytics>=8.3.185,<9',
+            'ultralytics>=8.3.185,<9', ULTRALYTICS_CLIP,
         ],
     },
     license_files=[

@@ -1,4 +1,4 @@
-# Optional dependencies for Auto Annotate (zero-shot detection).
+# Optional dependencies for Auto Annotate (Grounding DINO backend).
 #
 #   pip install -r requirements/requirements-auto-annotate.txt
 #

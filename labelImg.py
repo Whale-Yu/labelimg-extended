@@ -63,7 +63,8 @@ from libs.annotation_review import (
     PENDING_SUFFIX, is_pending, mark_pending, mark_reviewed,
     pending_annotation_path, pending_details, remove_pending_record)
 from libs.zero_shot_detector import (
-    DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD, parse_classes)
+    DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD, ZERO_SHOT_MODELS,
+    parse_classes)
 
 __appname__ = 'LabelImg Extended'
 
@@ -219,7 +220,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self._batch_ui_state = None
         saved_auto_model = ustr(
             settings.get(SETTING_AUTO_ANNOTATE_MODEL, u'tiny'))
-        if saved_auto_model not in (u'tiny', u'base'):
+        if saved_auto_model not in ZERO_SHOT_MODELS:
             saved_auto_model = u'tiny'
         saved_auto_mode = ustr(settings.get(
             SETTING_AUTO_ANNOTATE_MODE, MODE_ZERO_SHOT))
@@ -1085,7 +1086,7 @@ class MainWindow(QMainWindow, WindowMixin):
                 u'Model class names must be unique.', 'warning')
             return False
         model = ustr(params.get('model', u'tiny'))
-        if model not in (u'tiny', u'base'):
+        if model not in ZERO_SHOT_MODELS:
             model = u'tiny'
         self.auto_annotate_params = {
             'mode': mode,

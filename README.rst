@@ -69,9 +69,11 @@ Auto annotate (zero-shot and custom YOLO)
 
 The dedicated ``Auto Annotate`` action at the bottom of the left toolbar
 (``Ctrl+Shift+Z``) opens a modal configuration dialog. ``Zero-shot Detection``
-accepts comma-separated class prompts, an open-vocabulary model, and box/text
-thresholds. ``Custom YOLO Model`` accepts a trusted local Ultralytics detection
-``.pt`` checkpoint plus confidence and IoU thresholds. Selecting a checkpoint
+accepts comma-separated class prompts and ten open-vocabulary choices: Grounding
+DINO tiny/base plus YOLOv8s/m/l/x-World and WorldV2. Grounding DINO exposes box
+and text thresholds; YOLO-World exposes confidence and NMS IoU thresholds.
+``Custom YOLO Model`` accepts a trusted local Ultralytics detection ``.pt``
+checkpoint plus confidence and IoU thresholds. Selecting a checkpoint
 immediately validates it and displays its task, classes, stride, and recorded
 training size. The toolbar icon turns purple while a configuration is active;
 reopen the dialog to edit or disable it.
@@ -79,8 +81,8 @@ reopen the dialog to edit or disable it.
 Both modes expose the same ``Inference device`` selector. CPU is always the
 default, including on machines with a GPU; choosing GPU is explicit and is
 remembered for later sessions. The dialog checks NVIDIA hardware, PyTorch CUDA,
-and (for Custom YOLO) torchvision's CUDA NMS separately. Finding a graphics
-card therefore does not incorrectly imply that the Python runtime is ready.
+and (for Custom YOLO and YOLO-World) torchvision's CUDA NMS separately. Finding
+a graphics card therefore does not incorrectly imply that the Python runtime is ready.
 An unavailable GPU option is disabled rather than silently falling back during
 inference. Detection runs in the background the first time the dialog opens,
 then the result is cached; use ``Refresh`` to recheck without making the
@@ -105,10 +107,12 @@ current file, so the annotation interface cannot be changed until the worker
 has finished. ``Cancel Batch`` requests cooperative cancellation and keeps the
 window locked until the current inference exits safely.
 
-The feature ports the zero-shot pre-annotation of
-`VisioFirm <https://github.com/OschAI/VisioFirm>`_ and runs the same
-Grounding DINO model, but loads it through HuggingFace ``transformers`` so it
-installs with plain pip and also works on CPU.
+The Grounding DINO path ports the zero-shot pre-annotation of
+`VisioFirm <https://github.com/OschAI/VisioFirm>`_, but loads the model through
+HuggingFace ``transformers`` so it installs with plain pip and also works on
+CPU. The YOLO-World path follows Ultralytics' open-vocabulary API and calls
+``YOLOWorld.set_classes()`` with the requested classes before prediction; it
+does not merely filter the checkpoint's original class-name table.
 On Windows, labelimgx automatically uses Transformers' built-in PyTorch
 attention implementation when the optional MSVC compiler is unavailable, so
 the first AI run does not emit harmless custom-kernel build warnings.
@@ -163,8 +167,8 @@ annotation interface to prevent concurrent dataset changes. Cancelling waits
 for the current inference to exit; the interface is restored only after the
 worker thread has finished.
 
-The optional dependencies are not installed with the base app. For zero-shot
-detection, install the tested detector dependency set with::
+The optional dependencies are not installed with the base app. For Grounding
+DINO zero-shot detection, install the tested detector dependency set with::
 
     python -m pip install torch "transformers==4.41.2" pillow
 
@@ -175,6 +179,15 @@ For trusted local Ultralytics YOLO models, install::
 or, from a source checkout::
 
     python -m pip install ".[custom-yolo]"
+
+For the eight official YOLO-World choices, install from a source checkout with::
+
+    python -m pip install ".[yolo-world]"
+
+This extra pins the Ultralytics CLIP fork and therefore needs Git plus access to
+GitHub. To install Grounding DINO, Custom YOLO, and YOLO-World together, use::
+
+    python -m pip install ".[all-auto-annotate]"
 
 ``torch`` and ``torchvision`` must target the same CPU/CUDA backend. If a CUDA
 torch is already installed, install its matching torchvision build from the
@@ -190,14 +203,23 @@ the copied command in the same Python environment, restart the app, then open
 the dialog again. If a safe wheel combination cannot be inferred, follow the
 linked official PyTorch selector instead of forcing an unverified package.
 
-The first run downloads the Grounding DINO weights (~700 MB for ``tiny``)
-from the HuggingFace hub into its cache. If huggingface.co is hard to reach,
-set ``HF_ENDPOINT=https://hf-mirror.com`` before starting the app. Without
-these packages the app works normally and its status message explains what to
-install when you try to run detection. A PyTorch ``.pt`` checkpoint uses pickle
-deserialization and can execute code while loading, so only select files from
-a trusted source. Ultralytics is an optional AGPL-3.0 dependency; see
-``THIRD_PARTY_NOTICES.rst`` before distributing a combined installation.
+The first Grounding DINO run downloads its weights (~700 MB for ``tiny``) from
+the HuggingFace hub. If huggingface.co is hard to reach, set
+``HF_ENDPOINT=https://hf-mirror.com`` before starting the app. A selected
+YOLO-World checkpoint downloads about 25--148 MiB; the first custom vocabulary
+also downloads one shared CLIP ViT-B/32 weight of about 338 MiB. Trying all
+eight World checkpoints uses about 623 MiB plus CLIP, roughly 961 MiB total.
+World and CLIP files are stored outside the dataset in the labelimgx model
+cache; set ``LABELIMGX_MODEL_CACHE`` to override that cache directory.
+
+Without these packages the app works normally and its status message explains
+what to install when detection is requested. Inference explicitly disables
+Ultralytics' runtime auto-installer, so dependencies are never changed inside a
+running labelimgx process. A PyTorch ``.pt`` checkpoint uses pickle
+deserialization and can execute code while loading, so only select files from a
+trusted source. Ultralytics and its CLIP fork are optional AGPL-3.0
+dependencies; see ``THIRD_PARTY_NOTICES.rst`` before distributing a combined
+installation.
 
 YOLO class management
 ---------------------
@@ -244,13 +266,17 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post27``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post28``
 instead of ``main`` once the tag has been published.
 
 To install the tagged app and Custom YOLO runtime together (after installing a
 matching torch/torchvision pair), use::
 
-    python -m pip install "labelimg-extended[custom-yolo] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post27"
+    python -m pip install "labelimg-extended[custom-yolo] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post28"
+
+To install the tagged app with all auto-annotation backends, use::
+
+    python -m pip install "labelimg-extended[all-auto-annotate] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post28"
 
 The project is based on the archived `HumanSignal/labelImg
 <https://github.com/HumanSignal/labelImg>`_ repository and retains its MIT

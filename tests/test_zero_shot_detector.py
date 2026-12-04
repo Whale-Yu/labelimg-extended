@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import types
+from pathlib import Path
 from unittest import TestCase
 from unittest import mock
 
@@ -82,6 +83,41 @@ class _FakeProcessor:
         return []
 
 
+class _FakeYoloBoxes:
+    def __init__(self, boxes, scores, class_ids):
+        self.xyxy = _FakeTensor(boxes)
+        self.conf = _FakeTensor(scores)
+        self.cls = _FakeTensor(class_ids)
+
+
+class _FakeYoloResult:
+    def __init__(self, boxes, scores, class_ids, names=None):
+        self.boxes = _FakeYoloBoxes(boxes, scores, class_ids)
+        self.names = names or {}
+
+
+class _FakeYoloWorldModel:
+    def __init__(self, results=None, error=None):
+        self.results = list(results or [])
+        self.error = error
+        self.class_calls = []
+        self.predict_calls = []
+        self.device_calls = []
+
+    def to(self, device):
+        self.device_calls.append(device)
+        return self
+
+    def set_classes(self, classes):
+        self.class_calls.append(list(classes))
+
+    def predict(self, **kwargs):
+        self.predict_calls.append(dict(kwargs))
+        if self.error is not None:
+            raise self.error
+        return list(self.results)
+
+
 def _install_fake_detector(test_case, batches):
     """Stub _load_model and PIL so detect_objects runs without torch."""
 
@@ -116,6 +152,43 @@ def _install_fake_detector(test_case, batches):
     sys.modules['PIL'] = _FakePilModule
     test_case.addCleanup(test_case._restore_real_detector)
     return processor
+
+
+def _install_fake_world_detector(test_case, results=None, error=None):
+    """Stub _load_model and PIL for YOLO-World detect_objects tests."""
+
+    class _FakeImage:
+        size = (640, 480)
+
+        def convert(self, _mode):
+            return self
+
+    class _FakePilModule:
+        class Image:
+            @staticmethod
+            def open(_path):
+                return _FakeImage()
+
+    model = _FakeYoloWorldModel(results=results, error=error)
+    test_case._original_load_model = zero_shot_detector._load_model
+    test_case._original_pil = sys.modules.get('PIL')
+    test_case._fake_load_calls = []
+    cached = {
+        'backend': 'yolo_world',
+        'model': model,
+        'device': 'cpu',
+        'torch': _FakeTorch(),
+    }
+
+    def fake_load(key, device='cpu'):
+        test_case._fake_load_calls.append((key, device))
+        cached['device'] = device
+        return cached
+
+    zero_shot_detector._load_model = fake_load
+    sys.modules['PIL'] = _FakePilModule
+    test_case.addCleanup(test_case._restore_real_detector)
+    return model
 
 
 class TestParseClasses(TestCase):
@@ -197,6 +270,115 @@ class TestMissingDependencies(TestCase):
             self.assertIsInstance(name, str)
 
 
+class TestYoloWorldRegistryAndPaths(TestCase):
+
+    EXPECTED_MODELS = {
+        'yolov8s-world': 'yolov8s-world.pt',
+        'yolov8s-worldv2': 'yolov8s-worldv2.pt',
+        'yolov8m-world': 'yolov8m-world.pt',
+        'yolov8m-worldv2': 'yolov8m-worldv2.pt',
+        'yolov8l-world': 'yolov8l-world.pt',
+        'yolov8l-worldv2': 'yolov8l-worldv2.pt',
+        'yolov8x-world': 'yolov8x-world.pt',
+        'yolov8x-worldv2': 'yolov8x-worldv2.pt',
+    }
+
+    def test_registers_all_eight_official_world_weights(self):
+        self.assertEqual(
+            zero_shot_detector.YOLO_WORLD_MODELS, self.EXPECTED_MODELS)
+        for model_key, weight_name in self.EXPECTED_MODELS.items():
+            self.assertEqual(
+                zero_shot_detector.ZERO_SHOT_MODELS[model_key], weight_name)
+
+    def test_world_cache_override_is_absolute_and_never_uses_cwd(self):
+        with tempfile.TemporaryDirectory() as cache_root, \
+                tempfile.TemporaryDirectory() as working_directory, \
+                mock.patch.dict(
+                    os.environ,
+                    {'LABELIMGX_MODEL_CACHE': cache_root}, clear=False), \
+                mock.patch.object(
+                    zero_shot_detector.os, 'getcwd',
+                    return_value=working_directory):
+            cache_dir = zero_shot_detector._yolo_world_cache_dir()
+            weight_path = zero_shot_detector._yolo_world_weight_path(
+                'yolov8s-world.pt')
+
+        self.assertTrue(os.path.isabs(cache_dir))
+        self.assertEqual(
+            os.path.commonpath([cache_root, cache_dir]), cache_root)
+        self.assertEqual(os.path.dirname(weight_path), cache_dir)
+        self.assertEqual(os.path.basename(weight_path), 'yolov8s-world.pt')
+        self.assertNotEqual(
+            os.path.commonpath([working_directory, weight_path]),
+            working_directory)
+
+    def test_world_download_targets_managed_cache_and_pins_release(self):
+        calls = []
+
+        def attempt_download_asset(path, release=None):
+            calls.append((path, release))
+            with open(path, 'wb') as stream:
+                stream.write(b'fake world checkpoint')
+            return path
+
+        downloads = types.SimpleNamespace(
+            attempt_download_asset=attempt_download_asset)
+        with tempfile.TemporaryDirectory() as cache_dir, \
+                mock.patch.object(
+                    zero_shot_detector, '_yolo_world_cache_dir',
+                    return_value=cache_dir), \
+                mock.patch.object(
+                    zero_shot_detector.importlib, 'import_module',
+                    return_value=downloads):
+            resolved = zero_shot_detector._resolve_yolo_world_weight(
+                'yolov8x-worldv2.pt')
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], resolved)
+        self.assertEqual(calls[0][1], 'v8.4.0')
+        self.assertTrue(os.path.isabs(resolved))
+        self.assertEqual(os.path.basename(resolved), 'yolov8x-worldv2.pt')
+
+    def test_world_weight_path_rejects_traversal_and_non_pt_files(self):
+        for unsafe_name in ('../model.pt', 'nested/model.pt', 'model.onnx'):
+            with self.subTest(unsafe_name=unsafe_name):
+                with self.assertRaises(
+                        zero_shot_detector.ZeroShotDetectorError):
+                    zero_shot_detector._yolo_world_weight_path(unsafe_name)
+
+    def test_ultralytics_runtime_auto_install_is_disabled(self):
+        utils_module = types.ModuleType('ultralytics.utils')
+        checks_module = types.ModuleType('ultralytics.utils.checks')
+        utils_module.AUTOINSTALL = True
+        checks_module.AUTOINSTALL = True
+        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.dict(
+                sys.modules, {
+                    'ultralytics.utils': utils_module,
+                    'ultralytics.utils.checks': checks_module,
+                }):
+            zero_shot_detector._disable_ultralytics_autoinstall()
+            self.assertEqual(os.environ['YOLO_AUTOINSTALL'], 'False')
+            self.assertFalse(utils_module.AUTOINSTALL)
+            self.assertFalse(checks_module.AUTOINSTALL)
+
+    def test_clip_weights_use_the_managed_model_cache(self):
+        utils_module = types.ModuleType('ultralytics.utils')
+        text_module = types.ModuleType('ultralytics.nn.text_model')
+        utils_module.WEIGHTS_DIR = Path('weights')
+        text_module.WEIGHTS_DIR = Path('weights')
+        with tempfile.TemporaryDirectory() as cache_dir, mock.patch.object(
+                zero_shot_detector, '_yolo_world_cache_dir',
+                return_value=cache_dir), mock.patch.dict(sys.modules, {
+                    'ultralytics.utils': utils_module,
+                    'ultralytics.nn.text_model': text_module,
+                }):
+            clip_dir = zero_shot_detector._configure_yolo_world_cache()
+
+        self.assertEqual(utils_module.WEIGHTS_DIR, Path(cache_dir))
+        self.assertEqual(text_module.WEIGHTS_DIR, Path(cache_dir))
+        self.assertEqual(clip_dir, os.path.join(cache_dir, 'clip'))
+
+
 class TestModelLoading(TestCase):
 
     def setUp(self):
@@ -258,6 +440,37 @@ class TestModelLoading(TestCase):
 
         return (torch_module, transformers_module, FakeProcessor,
                 loaded_models, load_model)
+
+    @staticmethod
+    def _fake_world_runtime(cuda_available=True, load_error=None):
+        torch_module = types.ModuleType('torch')
+
+        class FakeCuda:
+            @staticmethod
+            def is_available():
+                return cuda_available
+
+        torch_module.cuda = FakeCuda()
+        torch_module.device = lambda name: 'torch-device:' + name
+
+        ultralytics_module = types.ModuleType('ultralytics')
+        load_calls = []
+        loaded_models = []
+
+        def load_yolo(weight_path):
+            load_calls.append(weight_path)
+            if load_error is not None:
+                raise load_error
+            model = _FakeYoloWorldModel()
+            loaded_models.append(model)
+            return model
+
+        ultralytics_module.YOLOWorld = load_yolo
+        clip_module = types.ModuleType('clip')
+        clip_module.load = lambda *_args, **_kwargs: (object(), object())
+        clip_module.tokenize = lambda *_args, **_kwargs: object()
+        return (torch_module, ultralytics_module, clip_module, load_calls,
+                loaded_models)
 
     def test_default_device_is_cpu_and_switch_evicts_other_device(self):
         (torch_module, transformers_module, _processor, loaded_models,
@@ -336,6 +549,138 @@ class TestModelLoading(TestCase):
         self.assertIn('cannot access a CUDA GPU', str(raised.exception))
         self.assertEqual(processor.calls, [])
         self.assertEqual(zero_shot_detector._MODEL_CACHE, {})
+
+    def test_world_loader_uses_dedicated_weight_path_and_cache(self):
+        (torch_module, ultralytics_module, clip_module, load_calls,
+         loaded_models) = self._fake_world_runtime(cuda_available=True)
+        weight_path = os.path.abspath(os.path.join(
+            'dedicated-cache', 'yolo-world', 'yolov8s-world.pt'))
+        with mock.patch.dict(
+                sys.modules,
+                {'torch': torch_module,
+                 'ultralytics': ultralytics_module,
+                 'clip': clip_module}), \
+                mock.patch.object(
+                    zero_shot_detector, 'missing_dependencies',
+                    return_value=[]), \
+                mock.patch.object(
+                    zero_shot_detector, '_resolve_yolo_world_weight',
+                    return_value=weight_path):
+            cpu_first = zero_shot_detector._load_model('yolov8s-world')
+            cpu_second = zero_shot_detector._load_model(
+                'yolov8s-world', 'cpu')
+            cuda_model = zero_shot_detector._load_model(
+                'yolov8s-world', 'cuda')
+
+        self.assertIs(cpu_first, cpu_second)
+        self.assertIsNot(cpu_first, cuda_model)
+        self.assertEqual(load_calls, [weight_path, weight_path])
+        self.assertEqual(len(loaded_models), 2)
+        self.assertEqual(
+            list(zero_shot_detector._MODEL_CACHE),
+            [('yolov8s-world', 'cuda')])
+        self.assertEqual(cpu_first['device'], 'cpu')
+        self.assertEqual(cuda_model['device'], 'cuda')
+
+    def test_world_cache_keeps_only_the_most_recent_world_checkpoint(self):
+        (torch_module, ultralytics_module, clip_module, load_calls,
+         _loaded_models) = self._fake_world_runtime(cuda_available=True)
+
+        def resolved_weight(filename):
+            return os.path.abspath(os.path.join('managed-cache', filename))
+
+        with mock.patch.dict(
+                sys.modules,
+                {'torch': torch_module,
+                 'ultralytics': ultralytics_module,
+                 'clip': clip_module}), \
+                mock.patch.object(
+                    zero_shot_detector, 'missing_dependencies',
+                    return_value=[]), \
+                mock.patch.object(
+                    zero_shot_detector, '_resolve_yolo_world_weight',
+                    side_effect=resolved_weight):
+            zero_shot_detector._load_model('yolov8s-world')
+            zero_shot_detector._load_model('yolov8m-worldv2')
+
+        self.assertEqual(len(load_calls), 2)
+        self.assertEqual(
+            list(zero_shot_detector._MODEL_CACHE),
+            [('yolov8m-worldv2', 'cpu')])
+
+    def test_world_cuda_unavailable_fails_before_loading_weights(self):
+        (torch_module, ultralytics_module, clip_module, load_calls,
+         _loaded_models) = self._fake_world_runtime(cuda_available=False)
+        with mock.patch.dict(
+                sys.modules,
+                {'torch': torch_module,
+                 'ultralytics': ultralytics_module,
+                 'clip': clip_module}), \
+                mock.patch.object(
+                    zero_shot_detector, 'missing_dependencies',
+                    return_value=[]), \
+                mock.patch.object(
+                    zero_shot_detector, '_resolve_yolo_world_weight') \
+                as weight_path:
+            with self.assertRaises(
+                    zero_shot_detector.ZeroShotDetectorError) as raised:
+                zero_shot_detector._load_model(
+                    'yolov8s-worldv2', 'cuda')
+
+        self.assertIn('cannot access a CUDA GPU', str(raised.exception))
+        weight_path.assert_not_called()
+        self.assertEqual(load_calls, [])
+        self.assertEqual(zero_shot_detector._MODEL_CACHE, {})
+
+    def test_world_load_failure_names_model_and_preserves_cause(self):
+        (torch_module, ultralytics_module, clip_module, _load_calls,
+         _loaded_models) = self._fake_world_runtime(
+             load_error=RuntimeError('download failed'))
+        weight_path = os.path.abspath(os.path.join(
+            'dedicated-cache', 'yolo-world', 'yolov8m-worldv2.pt'))
+        with mock.patch.dict(
+                sys.modules,
+                {'torch': torch_module,
+                 'ultralytics': ultralytics_module,
+                 'clip': clip_module}), \
+                mock.patch.object(
+                    zero_shot_detector, 'missing_dependencies',
+                    return_value=[]), \
+                mock.patch.object(
+                    zero_shot_detector, '_resolve_yolo_world_weight',
+                    return_value=weight_path):
+            with self.assertRaises(
+                    zero_shot_detector.ZeroShotDetectorError) as raised:
+                zero_shot_detector._load_model('yolov8m-worldv2')
+
+        message = str(raised.exception)
+        self.assertIn('yolov8m-worldv2.pt', message)
+        self.assertIn('download failed', message)
+        self.assertEqual(zero_shot_detector._MODEL_CACHE, {})
+
+    def test_world_rejects_wrong_clip_module_before_loading_weights(self):
+        (torch_module, ultralytics_module, _clip_module, load_calls,
+         _loaded_models) = self._fake_world_runtime(cuda_available=True)
+        wrong_clip = types.ModuleType('clip')
+        with mock.patch.dict(
+                sys.modules,
+                {'torch': torch_module,
+                 'ultralytics': ultralytics_module,
+                 'clip': wrong_clip}), \
+                mock.patch.object(
+                    zero_shot_detector, 'missing_dependencies',
+                    return_value=[]), \
+                mock.patch.object(
+                    zero_shot_detector, '_resolve_yolo_world_weight') \
+                as weight_path:
+            with self.assertRaises(
+                    zero_shot_detector.ZeroShotDetectorError) as raised:
+                zero_shot_detector._load_model('yolov8s-worldv2')
+
+        self.assertIn(
+            'not the Ultralytics CLIP runtime', str(raised.exception))
+        weight_path.assert_not_called()
+        self.assertEqual(load_calls, [])
 
     def test_rejects_unknown_device_before_loading_dependencies(self):
         with mock.patch.object(
@@ -557,6 +902,117 @@ class TestDetectObjects(TestCase):
             image_path, ['person'], device='cuda')
 
         self.assertEqual(self._fake_load_calls, [('tiny', 'cuda')])
+
+    def test_world_sets_classes_forwards_thresholds_and_maps_results(self):
+        result = _FakeYoloResult(
+            boxes=[
+                [10, 10, 100, 100],
+                [-10, -5, 700, 490],
+                [20, 20, 20.5, 60],
+            ],
+            scores=[0.91, 0.72, 0.60],
+            class_ids=[0, 1, 0],
+            names={0: 'wrong-name', 1: 'also-wrong'})
+        model = _install_fake_world_detector(self, [result])
+        with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as temp:
+            image_path = temp.name
+        self.addCleanup(os.remove, image_path)
+
+        detections = zero_shot_detector.detect_objects(
+            image_path,
+            ['photo of Drone', 'red car'],
+            box_threshold=0.42,
+            text_threshold=0.18,
+            iou_threshold=0.61,
+            model='yolov8s-worldv2',
+            device='cuda')
+
+        self.assertEqual(model.class_calls, [['Drone', 'red car']])
+        self.assertEqual(len(model.predict_calls), 1)
+        predict_call = model.predict_calls[0]
+        self.assertEqual(predict_call['source'], image_path)
+        self.assertEqual(predict_call['conf'], 0.42)
+        self.assertEqual(predict_call['iou'], 0.61)
+        self.assertEqual(predict_call['device'], 'cuda:0')
+        self.assertFalse(predict_call['verbose'])
+        self.assertNotIn('text_threshold', predict_call)
+        self.assertEqual(
+            self._fake_load_calls, [('yolov8s-worldv2', 'cuda')])
+        self.assertEqual(
+            [item['label'] for item in detections], ['Drone', 'red car'])
+        self.assertEqual(
+            [item['score'] for item in detections], [0.91, 0.72])
+        self.assertEqual(
+            detections[1]['box'], [0.0, 0.0, 640.0, 480.0])
+
+    def test_world_default_iou_is_point_seven(self):
+        model = _install_fake_world_detector(self, [
+            _FakeYoloResult(
+                boxes=[[1, 1, 40, 40]], scores=[0.8], class_ids=[0])
+        ])
+        with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as temp:
+            image_path = temp.name
+        self.addCleanup(os.remove, image_path)
+
+        zero_shot_detector.detect_objects(
+            image_path, ['person'], model='yolov8x-world')
+
+        self.assertEqual(model.predict_calls[0]['iou'], 0.70)
+
+    def test_world_reuses_prompt_embeddings_until_classes_change(self):
+        model = _install_fake_world_detector(self, [
+            _FakeYoloResult(
+                boxes=[[1, 1, 40, 40]], scores=[0.8], class_ids=[0])
+        ])
+        with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as temp:
+            image_path = temp.name
+        self.addCleanup(os.remove, image_path)
+
+        zero_shot_detector.detect_objects(
+            image_path, ['person'], model='yolov8s-worldv2')
+        zero_shot_detector.detect_objects(
+            image_path, ['person'], model='yolov8s-worldv2')
+        zero_shot_detector.detect_objects(
+            image_path, ['vehicle'], model='yolov8s-worldv2')
+
+        self.assertEqual(model.class_calls, [['person'], ['vehicle']])
+        self.assertEqual(len(model.predict_calls), 3)
+
+    def test_world_predict_failure_is_wrapped_for_the_user(self):
+        _install_fake_world_detector(
+            self,
+            error=RuntimeError(
+                "Could not run 'torchvision::nms' on the CUDA backend"))
+        with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as temp:
+            image_path = temp.name
+        self.addCleanup(os.remove, image_path)
+
+        with self.assertRaises(
+                zero_shot_detector.ZeroShotDetectorError) as raised:
+            zero_shot_detector.detect_objects(
+                image_path, ['person'], model='yolov8l-world',
+                device='cuda')
+
+        message = str(raised.exception)
+        self.assertIn('CUDA NMS', message)
+        self.assertIn('torchvision', message)
+        self.assertIn('matching CUDA builds', message)
+
+    def test_world_rejects_class_ids_outside_requested_vocabulary(self):
+        _install_fake_world_detector(self, [
+            _FakeYoloResult(
+                boxes=[[1, 1, 40, 40]], scores=[0.8], class_ids=[7])
+        ])
+        with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as temp:
+            image_path = temp.name
+        self.addCleanup(os.remove, image_path)
+
+        with self.assertRaises(
+                zero_shot_detector.ZeroShotDetectorError) as raised:
+            zero_shot_detector.detect_objects(
+                image_path, ['person'], model='yolov8l-worldv2')
+
+        self.assertIn('unknown prompt class id 7', str(raised.exception))
 
     def test_rejects_missing_image_and_empty_classes(self):
         with self.assertRaises(zero_shot_detector.ZeroShotDetectorError):

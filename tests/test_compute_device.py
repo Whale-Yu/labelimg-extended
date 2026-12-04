@@ -143,6 +143,7 @@ class TestComputeDevice(TestCase):
             hardware(True, 'RTX Test', '13.0'))
         self.assertTrue(compute_device.is_gpu_ready(info, 'zero_shot'))
         self.assertTrue(compute_device.is_gpu_ready(info, 'custom_yolo'))
+        self.assertTrue(compute_device.is_gpu_ready(info, 'yolo_world'))
         self.assertEqual(info['gpu_name'], 'Test GPU')
         self.assertIn('GPU ready', info['status'])
         self.assertEqual(
@@ -155,6 +156,7 @@ class TestComputeDevice(TestCase):
             nms_result=(False, '0.29.2+cpu', 'CUDA NMS unavailable'))
         self.assertTrue(compute_device.is_gpu_ready(info, 'zero_shot'))
         self.assertFalse(compute_device.is_gpu_ready(info, 'custom_yolo'))
+        self.assertFalse(compute_device.is_gpu_ready(info, 'yolo_world'))
         self.assertEqual(
             compute_device.build_gpu_setup_command(info, 'zero_shot'), '')
         command = compute_device.build_gpu_setup_command(
@@ -168,6 +170,11 @@ class TestComputeDevice(TestCase):
         self.assertFalse(info['setup_available'])
         self.assertFalse(info['zero_shot_setup_available'])
         self.assertTrue(info['custom_yolo_setup_available'])
+        self.assertTrue(info['yolo_world_setup_available'])
+        world_command = compute_device.build_gpu_setup_command(
+            info, compute_device.MODE_YOLO_WORLD)
+        self.assertIn('ultralytics>=8.3.185,<9', world_command)
+        self.assertIn('ultralytics/CLIP.git@', world_command)
 
     def test_unknown_torch_release_never_guesses_torchvision(self):
         info = self._detect(
@@ -262,6 +269,8 @@ class TestComputeDevice(TestCase):
                 'zero_shot_setup_available',
             compute_device.MODE_CUSTOM_YOLO:
                 'custom_yolo_setup_available',
+            compute_device.MODE_YOLO_WORLD:
+                'yolo_world_setup_available',
         }
         for mode, field in fields.items():
             command = compute_device.build_gpu_setup_command(info, mode)

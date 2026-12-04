@@ -10,7 +10,8 @@ from PyQt5.QtWidgets import QApplication, QDialog, QWidget
 
 from libs.auto_annotate_panel import (
     BATCH_RESULT, DEVICE_CPU, DEVICE_CUDA, DISABLE_RESULT,
-    MODE_CUSTOM_YOLO, MODE_ZERO_SHOT, AutoAnnotateConfigDialog,
+    MODE_CUSTOM_YOLO, MODE_YOLO_WORLD, MODE_ZERO_SHOT,
+    AutoAnnotateConfigDialog,
     BatchAnnotateProgressDialog)
 
 
@@ -465,6 +466,43 @@ class TestAutoAnnotateConfigDialog(TestCase):
         self.assertFalse(self.dialog.disable_button.isHidden())
         self.assertEqual(self.dialog.get_params(), expected)
 
+    def test_zero_shot_model_list_includes_all_yolo_world_variants(self):
+        model_keys = [
+            self.dialog.model_combo.itemData(index)
+            for index in range(self.dialog.model_combo.count())
+        ]
+        self.assertEqual(model_keys, [
+            'tiny', 'base',
+            'yolov8s-world', 'yolov8s-worldv2',
+            'yolov8m-world', 'yolov8m-worldv2',
+            'yolov8l-world', 'yolov8l-worldv2',
+            'yolov8x-world', 'yolov8x-worldv2',
+        ])
+
+    def test_yolo_world_uses_confidence_and_iou_controls(self):
+        self.assertTrue(self.dialog.text_threshold_spin.isEnabled())
+        self.assertFalse(self.dialog.world_iou_threshold_spin.isEnabled())
+        world_index = self.dialog.model_combo.findData('yolov8s-worldv2')
+        self.dialog.model_combo.setCurrentIndex(world_index)
+        self.dialog.classes_edit.setText('drone, bird')
+        self.dialog.box_threshold_spin.setValue(0.40)
+        self.dialog.world_iou_threshold_spin.setValue(0.55)
+
+        self.assertEqual(
+            self.dialog.box_threshold_label.text(), 'Confidence threshold')
+        self.assertFalse(self.dialog.text_threshold_spin.isEnabled())
+        self.assertTrue(self.dialog.world_iou_threshold_spin.isEnabled())
+        params = self.dialog.get_params()
+        self.assertEqual(params['model'], 'yolov8s-worldv2')
+        self.assertEqual(params['box_threshold'], 0.40)
+        self.assertEqual(params['iou_threshold'], 0.55)
+
+        self.dialog.model_combo.setCurrentIndex(
+            self.dialog.model_combo.findData('tiny'))
+        self.assertEqual(self.dialog.box_threshold_label.text(), 'Box threshold')
+        self.assertTrue(self.dialog.text_threshold_spin.isEnabled())
+        self.assertFalse(self.dialog.world_iou_threshold_spin.isEnabled())
+
     def test_custom_model_is_inspected_immediately_and_supplies_classes(self):
         with mock.patch(
                 'libs.auto_annotate_panel.inspect_custom_yolo_model',
@@ -593,7 +631,8 @@ class TestAutoAnnotateConfigDialog(TestCase):
         def ready(info, mode):
             return bool(info.get(
                 'custom_yolo_cuda_ready'
-                if mode == MODE_CUSTOM_YOLO else 'cuda_ready'))
+                if mode in (MODE_CUSTOM_YOLO, MODE_YOLO_WORLD)
+                else 'cuda_ready'))
 
         with mock.patch(
                 'libs.auto_annotate_panel.detect_compute_environment',
@@ -618,6 +657,45 @@ class TestAutoAnnotateConfigDialog(TestCase):
         self.assertIn(
             'torchvision CUDA NMS',
             self.dialog.device_status_label.text())
+
+    def test_yolo_world_requires_cuda_nms_support(self):
+        environment = {
+            'cuda_ready': True,
+            'custom_yolo_cuda_ready': False,
+            'nvidia_gpu_detected': True,
+            'gpu_name': 'NVIDIA Test GPU',
+            'status': (
+                'PyTorch CUDA is ready, but torchvision CUDA NMS is not.'),
+        }
+
+        def ready(info, mode):
+            return bool(info.get(
+                'custom_yolo_cuda_ready'
+                if mode in (MODE_CUSTOM_YOLO, MODE_YOLO_WORLD)
+                else 'cuda_ready'))
+
+        with mock.patch(
+                'libs.auto_annotate_panel.detect_compute_environment',
+                return_value=environment), mock.patch(
+                    'libs.auto_annotate_panel.is_gpu_ready',
+                    side_effect=ready), mock.patch(
+                        'libs.auto_annotate_panel.build_gpu_setup_command',
+                        return_value='repair torchvision') as build_command:
+            self.dialog.refresh_compute_environment()
+            self.wait_for_compute_environment()
+            cuda_index = self.dialog.device_combo.findData(DEVICE_CUDA)
+            self.assertTrue(
+                self.dialog.device_combo.model().item(cuda_index).isEnabled())
+            self.dialog.device_combo.setCurrentIndex(cuda_index)
+
+            world_index = self.dialog.model_combo.findData(
+                'yolov8s-worldv2')
+            self.dialog.model_combo.setCurrentIndex(world_index)
+
+        self.assertEqual(self.dialog.device_combo.currentData(), DEVICE_CPU)
+        self.assertFalse(
+            self.dialog.device_combo.model().item(cuda_index).isEnabled())
+        build_command.assert_called_with(environment, MODE_YOLO_WORLD)
 
     def test_no_gpu_hardware_keeps_setup_action_hidden(self):
         environment = {
