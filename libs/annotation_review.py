@@ -132,6 +132,24 @@ def mark_reviewed(annotation_path):
     return True
 
 
+def discard_pending(annotation_path):
+    """Delete one provisional label and forget its optional review metadata."""
+    if not annotation_path:
+        return False
+    pending_path = pending_annotation_path(annotation_path)
+    try:
+        os.remove(pending_path)
+    except FileNotFoundError:
+        return False
+    # The pending extension is the source of truth. Once it is gone, stale
+    # optional metadata cannot keep the image in AI Pending state.
+    try:
+        remove_pending_record(annotation_path)
+    except OSError:
+        pass
+    return True
+
+
 def remove_pending_record(annotation_path):
     """Forget one annotation's review metadata without touching labels.
 

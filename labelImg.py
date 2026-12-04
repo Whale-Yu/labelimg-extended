@@ -60,7 +60,7 @@ from libs.auto_annotate_panel import (
     MODE_CUSTOM_YOLO, MODE_ZERO_SHOT, AutoAnnotateConfigDialog,
     BatchAnnotateProgressDialog)
 from libs.annotation_review import (
-    PENDING_SUFFIX, is_pending, mark_pending, mark_reviewed,
+    PENDING_SUFFIX, discard_pending, is_pending, mark_pending, mark_reviewed,
     pending_annotation_path, pending_details, remove_pending_record)
 from libs.zero_shot_detector import (
     DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD, ZERO_SHOT_MODELS,
@@ -336,23 +336,34 @@ class MainWindow(QMainWindow, WindowMixin):
             u'padding: 2px 14px; font-weight: 600; } '
             u'#autoApproveNextButton:enabled { color: white; '
             u'background: #7b1fa2; border: 1px solid #6a1b9a; '
+            u'border-radius: 4px; } '
+            u'#autoClearAiButton:enabled { color: #b23c17; '
+            u'background: #fff8f3; border: 1px solid #ef9a73; '
             u'border-radius: 4px; }')
         auto_bar_layout = QHBoxLayout(self.auto_annotate_bar)
         auto_bar_layout.setContentsMargins(8, 5, 8, 5)
         auto_bar_layout.setSpacing(8)
         self.auto_run_button = QPushButton(u'Annotate Current Image')
+        self.auto_clear_ai_button = QPushButton(u'Clear AI Annotations')
         self.auto_approve_next_button = QPushButton(u'Approve & Next')
+        self.auto_clear_ai_button.setObjectName(u'autoClearAiButton')
         self.auto_approve_next_button.setObjectName(
             u'autoApproveNextButton')
         self.auto_run_button.setToolTip(
             u'Annotate the current image and save it as AI Pending for review')
         self.auto_approve_next_button.setToolTip(
             u'Approve the current AI Pending annotation and open the next image')
-        for button in (self.auto_run_button, self.auto_approve_next_button):
+        self.auto_clear_ai_button.setToolTip(
+            u'Remove AI-origin boxes and leave AI Pending review; manual '
+            u'boxes are kept as normal annotations')
+        for button in (self.auto_run_button, self.auto_clear_ai_button,
+                       self.auto_approve_next_button):
             button.setEnabled(False)
             auto_bar_layout.addWidget(button, 1)
         self.auto_run_button.clicked.connect(
             self.run_configured_auto_annotate)
+        self.auto_clear_ai_button.clicked.connect(
+            self.clear_current_ai_annotations)
         self.auto_approve_next_button.clicked.connect(
             partial(self.confirm_ai_review, advance=True))
 
@@ -1014,6 +1025,9 @@ class MainWindow(QMainWindow, WindowMixin):
                 self.auto_annotate_configured and has_image and is_yolo and
                 idle_annotation_page and not self.auto_review_pending)
             self.auto_approve_next_button.setEnabled(
+                self.auto_review_pending and has_image and is_yolo and
+                idle_annotation_page)
+            self.auto_clear_ai_button.setEnabled(
                 self.auto_review_pending and has_image and is_yolo and
                 idle_annotation_page)
             if self.auto_review_pending:
@@ -1919,6 +1933,74 @@ class MainWindow(QMainWindow, WindowMixin):
             u'Image confirmed as reviewed.', 'success')
         if advance:
             self.open_next_after_completion()
+        return True
+
+    def clear_current_ai_annotations(self):
+        """Remove AI-origin boxes and leave the pending-review workflow."""
+        if not self.file_path or self.label_file_format != LabelFileFormat.YOLO:
+            return False
+        annotation_path = self.yolo_annotation_path()
+        if not is_pending(annotation_path):
+            self.set_auto_annotate_status(
+                u'This image is not awaiting AI review.', 'warning')
+            return False
+
+        retained_shapes = [
+            shape for shape in self.canvas.shapes
+            if not getattr(shape, 'auto_generated', False)
+        ]
+        had_reviewed_annotation = os.path.isfile(annotation_path)
+        review_details = pending_details(annotation_path)
+        human_modified = bool(review_details.get('human_modified'))
+        save_retained_shapes = bool(
+            retained_shapes and (
+                self.dirty or human_modified or
+                not had_reviewed_annotation))
+
+        # Preserve work that the user drew manually while reviewing. Save only
+        # those non-AI shapes as a normal label before deleting the provisional
+        # file. Temporarily swapping the canvas list avoids mutating the live UI
+        # until every disk operation has succeeded.
+        if save_retained_shapes:
+            original_shapes = self.canvas.shapes
+            self.canvas.shapes = retained_shapes
+            try:
+                saved = self.save_labels(annotation_path)
+            finally:
+                self.canvas.shapes = original_shapes
+            if not saved:
+                self.set_auto_annotate_status(
+                    u'Could not save the retained manual annotations.',
+                    'error')
+                return False
+
+        try:
+            discarded = discard_pending(annotation_path)
+        except OSError as error:
+            self.set_auto_annotate_status(
+                u'Could not clear AI annotations: {}'.format(error),
+                'error')
+            return False
+        if not discarded:
+            self.set_auto_annotate_status(
+                u'Pending label is missing; nothing was cleared.', 'warning')
+            return False
+
+        current_file = self.file_path
+        self.set_clean()
+        if not self.load_file(current_file):
+            self.set_auto_annotate_status(
+                u'AI annotations were cleared, but the image could not be '
+                u'reloaded.', 'error')
+            return False
+        self.refresh_file_item_annotation(current_file)
+        if save_retained_shapes:
+            message = u'AI annotations cleared; manual annotations saved.'
+        elif had_reviewed_annotation:
+            message = u'AI result cleared; previous reviewed label restored.'
+        else:
+            message = u'AI annotations cleared; image is unannotated.'
+        self.set_auto_annotate_status(message, 'success')
         return True
 
     def open_next_after_completion(self):
@@ -2948,16 +3030,20 @@ class MainWindow(QMainWindow, WindowMixin):
 
     def _save_file(self, annotation_file_path):
         pending_final_path = None
+        pending_was_edited = False
         if (annotation_file_path and
                 self.label_file_format == LabelFileFormat.YOLO):
             final_path = self.yolo_annotation_path()
             if final_path and is_pending(final_path):
                 pending_final_path = final_path
+                pending_was_edited = bool(self.dirty)
                 annotation_file_path = pending_annotation_path(final_path)
         if annotation_file_path and self.save_labels(annotation_file_path):
             if (pending_final_path is not None and
                     not self.update_pending_review_details(
-                        pending_final_path)):
+                        pending_final_path,
+                        {'human_modified': True}
+                        if pending_was_edited else None)):
                 return
             if self.label_file_format == LabelFileFormat.YOLO:
                 self.is_negative_image = self.no_shapes()

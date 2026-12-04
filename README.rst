@@ -98,8 +98,12 @@ not infer input size from the checkpoint filename.
 The same dialog contains ``Batch Annotate`` for processing every unlabeled
 image with the displayed settings. It asks for confirmation after calculating
 the exact scope and never overwrites an existing annotation. For the current
-image, the canvas bottom contains only ``Annotate Current Image`` and
-``Approve & Next``.
+image, the canvas bottom contains ``Annotate Current Image``, ``Clear AI
+Annotations``, and ``Approve & Next``. The middle action removes AI-origin
+boxes and exits AI Pending: an AI-only result becomes Unannotated, while manual
+boxes drawn during review are kept as a normal annotation. If AI was rerun over
+an existing reviewed label and no manual edits were made, that reviewed label
+is restored unchanged.
 
 Single-image progress is shown briefly in the main status bar. A batch uses an
 application-modal progress window showing completed/total images and the
@@ -266,17 +270,17 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post28``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post29``
 instead of ``main`` once the tag has been published.
 
 To install the tagged app and Custom YOLO runtime together (after installing a
 matching torch/torchvision pair), use::
 
-    python -m pip install "labelimg-extended[custom-yolo] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post28"
+    python -m pip install "labelimg-extended[custom-yolo] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post29"
 
 To install the tagged app with all auto-annotation backends, use::
 
-    python -m pip install "labelimg-extended[all-auto-annotate] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post28"
+    python -m pip install "labelimg-extended[all-auto-annotate] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post29"
 
 The project is based on the archived `HumanSignal/labelImg
 <https://github.com/HumanSignal/labelImg>`_ repository and retains its MIT

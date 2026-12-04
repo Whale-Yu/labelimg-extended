@@ -567,8 +567,10 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertFalse(hasattr(self.win, 'auto_batch_button'))
         self.assertEqual(
             [self.win.auto_run_button.text(),
+             self.win.auto_clear_ai_button.text(),
              self.win.auto_approve_next_button.text()],
-            ['Annotate Current Image', 'Approve & Next'])
+            ['Annotate Current Image', 'Clear AI Annotations',
+             'Approve & Next'])
         self.assertFalse(self.win.dirty)
         self.assertEqual(len(self.win.canvas.shapes), 2)
         self.assertEqual(self.win.canvas.shapes[0].label, 'person')
@@ -755,6 +757,68 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.assertTrue(os.path.isfile(label_path))
         self.assertEqual(os.path.getsize(label_path), 0)
         self.assertTrue(self.win.canvas.no_object_status)
+
+    def test_clear_ai_only_returns_image_to_unannotated(self):
+        self._run_detection_and_wait([DETECTIONS[0]])
+        label_path = os.path.join(self.label_dir, 'a.txt')
+        self.assertTrue(is_pending(label_path))
+        self.assertTrue(self.win.auto_clear_ai_button.isEnabled())
+
+        self.win.auto_clear_ai_button.click()
+
+        self.assertFalse(is_pending(label_path))
+        self.assertFalse(os.path.exists(label_path))
+        self.assertEqual(self.win.canvas.shapes, [])
+        self.assertIn('Unlabeled', self.win.annotation_status_label.text())
+        self.assertFalse(self.win.auto_approve_next_button.isEnabled())
+        self.assertFalse(self.win.auto_clear_ai_button.isEnabled())
+        self.assertEqual(
+            self.win.annotation_state_for_image(self.image_path),
+            'unannotated')
+
+    def test_clear_ai_keeps_manual_boxes_as_reviewed_annotation(self):
+        self._run_detection_and_wait([DETECTIONS[0]])
+        self._add_manual_shape('target')
+        label_path = os.path.join(self.label_dir, 'a.txt')
+        self.win.save_file()
+        self.assertFalse(self.win.dirty)
+
+        self.win.auto_clear_ai_button.click()
+
+        self.assertFalse(is_pending(label_path))
+        self.assertTrue(os.path.isfile(label_path))
+        self.assertEqual(
+            [shape.label for shape in self.win.canvas.shapes], ['target'])
+        self.assertTrue(all(
+            not shape.auto_generated and not shape.dashed
+            for shape in self.win.canvas.shapes))
+        self.assertFalse(self.win.auto_approve_next_button.isEnabled())
+        self.assertEqual(
+            self.win.annotation_state_for_image(self.image_path),
+            'annotated')
+        with open(label_path) as stream:
+            rows = [line for line in stream.read().splitlines() if line]
+        self.assertEqual(len(rows), 1)
+
+    def test_clear_ai_restores_existing_reviewed_annotation(self):
+        label_path = os.path.join(self.label_dir, 'a.txt')
+        original = '0 0.5 0.5 0.2 0.2\n'
+        with open(label_path, 'w') as stream:
+            stream.write(original)
+        self.assertTrue(self.win.load_file(self.image_path))
+        self._run_detection_and_wait([DETECTIONS[0]])
+        self.assertTrue(is_pending(label_path))
+
+        self.win.auto_clear_ai_button.click()
+
+        self.assertFalse(is_pending(label_path))
+        with open(label_path) as stream:
+            self.assertEqual(stream.read(), original)
+        self.assertEqual(
+            [shape.label for shape in self.win.canvas.shapes], ['target'])
+        self.assertTrue(all(
+            not shape.auto_generated and not shape.dashed
+            for shape in self.win.canvas.shapes))
 
     def test_rerunning_ai_keeps_last_reviewed_file_until_approval(self):
         label_path = os.path.join(self.label_dir, 'a.txt')

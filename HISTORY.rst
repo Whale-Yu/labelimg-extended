@@ -1,6 +1,19 @@
 History
 =======
 
+1.8.6.post29
+------------
+
+* Added ``Clear AI Annotations`` between ``Annotate Current Image`` and
+  ``Approve & Next``. It removes AI-origin boxes and exits AI Pending without
+  requiring approval.
+* Clearing an AI-only result returns the image to Unannotated. Manual boxes
+  drawn during review are retained and saved as a normal annotation, while an
+  existing reviewed label is restored unchanged when no manual edits were made.
+* Removed the provisional label and its per-image review metadata together so
+  File List status, filtering, canvas styling, and subsequent manual saves stay
+  consistent.
+
 1.8.6.post28
 ------------
 
