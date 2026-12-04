@@ -1,13 +1,16 @@
 import os
 import tempfile
+import threading
+import time
 from unittest import TestCase, mock
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QEventLoop, QTimer, Qt
 from PyQt5.QtWidgets import QApplication, QDialog
 
 from libs.auto_annotate_panel import (
-    BATCH_RESULT, DISABLE_RESULT, MODE_CUSTOM_YOLO, MODE_ZERO_SHOT,
-    AutoAnnotateConfigDialog, BatchAnnotateProgressDialog)
+    BATCH_RESULT, DEVICE_CPU, DEVICE_CUDA, DISABLE_RESULT,
+    MODE_CUSTOM_YOLO, MODE_ZERO_SHOT, AutoAnnotateConfigDialog,
+    BatchAnnotateProgressDialog)
 
 
 class TestAutoAnnotateConfigDialog(TestCase):
@@ -19,6 +22,15 @@ class TestAutoAnnotateConfigDialog(TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        self.compute_environment_patch = mock.patch(
+            'libs.auto_annotate_panel.detect_compute_environment',
+            return_value={
+                'cuda_ready': False,
+                'custom_yolo_cuda_ready': False,
+                'nvidia_gpu_detected': False,
+            })
+        self.detect_compute_environment = \
+            self.compute_environment_patch.start()
         self.dialog = AutoAnnotateConfigDialog()
         self.temp_dir = tempfile.TemporaryDirectory()
         self.model_path = os.path.join(self.temp_dir.name, 'custom.pt')
@@ -26,8 +38,21 @@ class TestAutoAnnotateConfigDialog(TestCase):
             stream.write(b'test checkpoint placeholder')
 
     def tearDown(self):
+        self.dialog.shutdown_compute_environment_worker()
+        self.app.processEvents()
         self.dialog.close()
         self.temp_dir.cleanup()
+        self.compute_environment_patch.stop()
+
+    def wait_for_compute_environment(self, timeout_ms=3000):
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while self.dialog._compute_environment_thread is not None:
+            if time.monotonic() >= deadline:
+                self.fail('Timed out waiting for GPU environment check')
+            loop = QEventLoop()
+            QTimer.singleShot(10, loop.quit)
+            loop.exec_()
+        self.app.processEvents()
 
     @staticmethod
     def valid_model_info(names=None):
@@ -63,8 +88,229 @@ class TestAutoAnnotateConfigDialog(TestCase):
         self.assertFalse(self.dialog.apply_button.isEnabled())
         self.assertFalse(self.dialog.batch_button.isEnabled())
 
+    def test_constructor_defers_compute_environment_detection(self):
+        self.detect_compute_environment.assert_not_called()
+        self.assertEqual(
+            self.dialog.device_combo.currentData(), DEVICE_CPU)
+        self.assertIn(
+            'checked when this dialog opens',
+            self.dialog.device_status_label.text())
+
+        self.dialog.prepare({}, False, ['person'])
+        self.assertIn(
+            'Checking GPU environment',
+            self.dialog.device_status_label.text())
+        self.wait_for_compute_environment()
+
+        self.detect_compute_environment.assert_called_once_with()
+
+    def test_repeated_prepare_reuses_compute_environment(self):
+        self.dialog.prepare({}, False, ['person'])
+        self.dialog.prepare({}, False, ['person'])
+        self.wait_for_compute_environment()
+
+        self.detect_compute_environment.assert_called_once_with()
+
+    def test_device_refresh_button_forces_a_new_detection(self):
+        self.dialog.prepare({}, False, ['person'])
+        self.wait_for_compute_environment()
+
+        self.dialog.device_refresh_button.clicked.emit(False)
+        self.assertIn(
+            'Checking GPU environment',
+            self.dialog.device_status_label.text())
+        self.wait_for_compute_environment()
+
+        self.assertEqual(self.detect_compute_environment.call_count, 2)
+
+    def test_prepare_shows_checking_state_while_probe_runs(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_detection():
+            started.set()
+            release.wait(2)
+            return {
+                'cuda_ready': False,
+                'custom_yolo_cuda_ready': False,
+                'nvidia_gpu_detected': False,
+            }
+
+        self.detect_compute_environment.side_effect = slow_detection
+        self.dialog.prepare({}, False, ['person'])
+
+        self.assertTrue(started.wait(1))
+        self.assertIn(
+            'Checking GPU environment',
+            self.dialog.device_status_label.text())
+        self.assertEqual(
+            self.dialog.device_combo.currentData(), DEVICE_CPU)
+        cuda_index = self.dialog.device_combo.findData(DEVICE_CUDA)
+        self.assertFalse(
+            self.dialog.device_combo.model().item(cuda_index).isEnabled())
+        self.assertFalse(self.dialog.apply_button.isEnabled())
+        self.assertFalse(self.dialog.batch_button.isEnabled())
+
+        release.set()
+        self.wait_for_compute_environment()
+
+        self.assertTrue(self.dialog.apply_button.isEnabled())
+
+    def test_saved_cuda_is_restored_after_async_detection(self):
+        environment = {
+            'cuda_ready': True,
+            'custom_yolo_cuda_ready': True,
+            'nvidia_gpu_detected': True,
+            'gpu_name': 'NVIDIA Test GPU',
+        }
+        self.detect_compute_environment.return_value = environment
+        self.dialog.prepare({
+            'classes': ['person'],
+            'device': DEVICE_CUDA,
+        }, False, [])
+
+        self.assertEqual(
+            self.dialog.device_combo.currentData(), DEVICE_CPU)
+        self.wait_for_compute_environment()
+
+        self.assertEqual(
+            self.dialog.device_combo.currentData(), DEVICE_CUDA)
+
+    def test_refresh_restores_current_cuda_after_ready_result(self):
+        environment = {
+            'cuda_ready': True,
+            'custom_yolo_cuda_ready': True,
+            'nvidia_gpu_detected': True,
+            'gpu_name': 'NVIDIA Test GPU',
+        }
+        self.detect_compute_environment.return_value = environment
+        self.dialog.prepare({}, False, ['person'])
+        self.wait_for_compute_environment()
+        cuda_index = self.dialog.device_combo.findData(DEVICE_CUDA)
+        self.dialog.device_combo.setCurrentIndex(cuda_index)
+
+        self.dialog.device_refresh_button.clicked.emit(False)
+
+        self.assertEqual(
+            self.dialog._pending_device_restore, DEVICE_CUDA)
+        self.assertEqual(
+            self.dialog.device_combo.currentData(), DEVICE_CPU)
+        self.wait_for_compute_environment()
+        self.assertEqual(
+            self.dialog.device_combo.currentData(), DEVICE_CUDA)
+
+    def test_repeated_refresh_queues_only_one_follow_up_probe(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_detection():
+            call_number = self.detect_compute_environment.call_count
+            if call_number == 1:
+                started.set()
+                release.wait(2)
+            return {
+                'cuda_ready': False,
+                'custom_yolo_cuda_ready': False,
+                'nvidia_gpu_detected': False,
+            }
+
+        self.detect_compute_environment.side_effect = slow_detection
+        self.dialog.refresh_compute_environment(force=True)
+        self.assertTrue(started.wait(1))
+
+        self.dialog.refresh_compute_environment(force=True)
+        self.dialog.refresh_compute_environment(force=True)
+        release.set()
+        self.wait_for_compute_environment()
+
+        self.assertEqual(self.detect_compute_environment.call_count, 2)
+
+    def test_close_during_probe_clears_late_device_restore(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_detection():
+            started.set()
+            release.wait(2)
+            return {
+                'cuda_ready': True,
+                'custom_yolo_cuda_ready': True,
+                'nvidia_gpu_detected': True,
+            }
+
+        self.detect_compute_environment.side_effect = slow_detection
+        self.dialog.prepare({
+            'classes': ['person'],
+            'device': DEVICE_CUDA,
+        }, False, [])
+        self.assertTrue(started.wait(1))
+        self.dialog.reject()
+
+        release.set()
+        self.wait_for_compute_environment()
+
+        self.assertIsNone(self.dialog._pending_device_restore)
+        self.assertEqual(
+            self.dialog.device_combo.currentData(), DEVICE_CPU)
+
+    def test_shutdown_waits_for_running_probe_without_thread_warning(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_detection():
+            started.set()
+            release.wait(2)
+            return {
+                'cuda_ready': False,
+                'custom_yolo_cuda_ready': False,
+                'nvidia_gpu_detected': False,
+            }
+
+        self.detect_compute_environment.side_effect = slow_detection
+        self.dialog.refresh_compute_environment(force=True)
+        self.assertTrue(started.wait(1))
+        release_timer = threading.Timer(0.05, release.set)
+        release_timer.start()
+
+        self.dialog.shutdown_compute_environment_worker()
+        release_timer.join()
+        self.app.processEvents()
+
+        thread = self.dialog._compute_environment_thread
+        self.assertTrue(thread is None or not thread.isRunning())
+
+    def test_user_device_choice_cancels_late_cuda_restore(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_detection():
+            started.set()
+            release.wait(2)
+            return {
+                'cuda_ready': True,
+                'custom_yolo_cuda_ready': True,
+                'nvidia_gpu_detected': True,
+                'gpu_name': 'NVIDIA Test GPU',
+            }
+
+        self.detect_compute_environment.side_effect = slow_detection
+        self.dialog.prepare({
+            'classes': ['person'],
+            'device': DEVICE_CUDA,
+        }, False, [])
+        self.assertTrue(started.wait(1))
+
+        cpu_index = self.dialog.device_combo.findData(DEVICE_CPU)
+        self.dialog.device_combo.activated.emit(cpu_index)
+        release.set()
+        self.wait_for_compute_environment()
+
+        self.assertEqual(
+            self.dialog.device_combo.currentData(), DEVICE_CPU)
+
     def test_prepare_uses_fallback_classes_and_default_values(self):
         self.dialog.prepare({}, False, ['person', 'car'])
+        self.wait_for_compute_environment()
 
         self.assertTrue(self.dialog.disable_button.isHidden())
         self.assertEqual(self.dialog.classes_edit.text(), 'person, car')
@@ -75,6 +321,7 @@ class TestAutoAnnotateConfigDialog(TestCase):
         self.assertEqual(params['custom_model_path'], '')
         self.assertEqual(params['confidence_threshold'], 0.25)
         self.assertEqual(params['iou_threshold'], 0.70)
+        self.assertEqual(params['device'], DEVICE_CPU)
         self.assertNotIn('imgsz', params)
 
     def test_prepare_restores_params_and_shows_disable_when_configured(self):
@@ -87,8 +334,10 @@ class TestAutoAnnotateConfigDialog(TestCase):
             'custom_model_path': '',
             'confidence_threshold': 0.25,
             'iou_threshold': 0.70,
+            'device': DEVICE_CPU,
         }
         self.dialog.prepare(expected, True, ['fallback'])
+        self.wait_for_compute_environment()
 
         self.assertFalse(self.dialog.disable_button.isHidden())
         self.assertEqual(self.dialog.get_params(), expected)
@@ -124,6 +373,178 @@ class TestAutoAnnotateConfigDialog(TestCase):
         self.assertEqual(params['iou_threshold'], 0.70)
         self.assertNotIn('imgsz', params)
         self.assertFalse(hasattr(self.dialog, 'imgsz_spin'))
+
+    def test_gpu_is_optional_and_cpu_remains_the_default(self):
+        environment = {
+            'cuda_ready': True,
+            'custom_yolo_cuda_ready': True,
+            'nvidia_gpu_detected': True,
+            'gpu_name': 'NVIDIA Test GPU',
+        }
+
+        def ready(info, mode):
+            key = ('custom_yolo_cuda_ready'
+                   if mode == MODE_CUSTOM_YOLO else 'cuda_ready')
+            return bool(info.get(key))
+
+        with mock.patch(
+                'libs.auto_annotate_panel.detect_compute_environment',
+                return_value=environment), mock.patch(
+                    'libs.auto_annotate_panel.is_gpu_ready',
+                    side_effect=ready):
+            self.dialog.refresh_compute_environment()
+            self.wait_for_compute_environment()
+
+            cuda_index = self.dialog.device_combo.findData(DEVICE_CUDA)
+            self.assertTrue(
+                self.dialog.device_combo.model().item(
+                    cuda_index).isEnabled())
+            self.assertEqual(
+                self.dialog.device_combo.currentData(), DEVICE_CPU)
+            self.assertIn(
+                'NVIDIA Test GPU', self.dialog.device_status_label.text())
+
+            self.dialog.device_combo.setCurrentIndex(cuda_index)
+            self.assertEqual(
+                self.dialog.get_params()['device'], DEVICE_CUDA)
+
+            self.dialog.prepare({
+                'classes': ['person'],
+                'device': DEVICE_CUDA,
+            }, False, [])
+            self.assertEqual(
+                self.dialog.get_params()['device'], DEVICE_CUDA)
+
+    def test_unready_gpu_is_disabled_and_setup_command_is_only_copied(self):
+        environment = {
+            'cuda_ready': False,
+            'custom_yolo_cuda_ready': False,
+            'nvidia_gpu_detected': True,
+            'gpu_name': 'NVIDIA Test GPU',
+            'status': 'Installed PyTorch build has no CUDA runtime.',
+        }
+        setup_command = 'python -m pip install torch --index-url test'
+        with mock.patch(
+                'libs.auto_annotate_panel.detect_compute_environment',
+                return_value=environment), mock.patch(
+                    'libs.auto_annotate_panel.is_gpu_ready',
+                    return_value=False), mock.patch(
+                        'libs.auto_annotate_panel.build_gpu_setup_command',
+                        return_value=setup_command):
+            self.dialog.refresh_compute_environment()
+            self.wait_for_compute_environment()
+            self.dialog.prepare({
+                'classes': ['person'],
+                'device': DEVICE_CUDA,
+            }, False, [])
+
+            cuda_index = self.dialog.device_combo.findData(DEVICE_CUDA)
+            self.assertFalse(
+                self.dialog.device_combo.model().item(
+                    cuda_index).isEnabled())
+            self.assertEqual(
+                self.dialog.get_params()['device'], DEVICE_CPU)
+            self.assertFalse(self.dialog.gpu_setup_button.isHidden())
+            self.assertIn(
+                'Installed PyTorch build has no CUDA runtime',
+                self.dialog.device_status_label.text())
+
+            self.assertEqual(
+                self.dialog._gpu_setup_command, setup_command)
+            self.dialog.copy_gpu_setup_command()
+            self.assertEqual(
+                QApplication.clipboard().text(), setup_command)
+            self.assertIn(
+                'Close labelimgx', self.dialog.device_status_label.text())
+
+    def test_custom_yolo_requires_its_cuda_nms_support(self):
+        environment = {
+            'cuda_ready': True,
+            'custom_yolo_cuda_ready': False,
+            'nvidia_gpu_detected': True,
+            'gpu_name': 'NVIDIA Test GPU',
+            'status': (
+                'PyTorch CUDA is ready, but torchvision CUDA NMS is not.'),
+        }
+
+        def ready(info, mode):
+            return bool(info.get(
+                'custom_yolo_cuda_ready'
+                if mode == MODE_CUSTOM_YOLO else 'cuda_ready'))
+
+        with mock.patch(
+                'libs.auto_annotate_panel.detect_compute_environment',
+                return_value=environment), mock.patch(
+                    'libs.auto_annotate_panel.is_gpu_ready',
+                    side_effect=ready), mock.patch(
+                        'libs.auto_annotate_panel.build_gpu_setup_command',
+                        return_value='repair torchvision'):
+            self.dialog.refresh_compute_environment()
+            self.wait_for_compute_environment()
+            cuda_index = self.dialog.device_combo.findData(DEVICE_CUDA)
+            self.dialog.device_combo.setCurrentIndex(cuda_index)
+            self.assertEqual(
+                self.dialog.device_combo.currentData(), DEVICE_CUDA)
+
+            self.dialog.custom_model_button.click()
+
+        self.assertEqual(
+            self.dialog.device_combo.currentData(), DEVICE_CPU)
+        self.assertFalse(
+            self.dialog.device_combo.model().item(cuda_index).isEnabled())
+        self.assertIn(
+            'torchvision CUDA NMS',
+            self.dialog.device_status_label.text())
+
+    def test_no_gpu_hardware_keeps_setup_action_hidden(self):
+        environment = {
+            'cuda_ready': False,
+            'custom_yolo_cuda_ready': False,
+            'nvidia_gpu_detected': False,
+            'guide_url': 'https://pytorch.org/get-started/locally/',
+        }
+        with mock.patch(
+                'libs.auto_annotate_panel.detect_compute_environment',
+                return_value=environment), mock.patch(
+                    'libs.auto_annotate_panel.is_gpu_ready',
+                    return_value=False), mock.patch(
+                        'libs.auto_annotate_panel.build_gpu_setup_command') \
+                as build_command:
+            self.dialog.refresh_compute_environment()
+            self.wait_for_compute_environment()
+
+        build_command.assert_not_called()
+        self.assertTrue(self.dialog.gpu_setup_button.isHidden())
+        self.assertIn(
+            'No NVIDIA GPU detected',
+            self.dialog.device_status_label.text())
+        self.assertIn(
+            'PyTorch guide', self.dialog.device_status_label.text())
+
+    def test_detected_gpu_without_safe_command_links_official_guide(self):
+        environment = {
+            'cuda_ready': False,
+            'custom_yolo_cuda_ready': False,
+            'nvidia_gpu_detected': True,
+            'status': 'NVIDIA driver details could not be determined.',
+            'guide_url': 'https://pytorch.org/get-started/locally/',
+        }
+        with mock.patch(
+                'libs.auto_annotate_panel.detect_compute_environment',
+                return_value=environment), mock.patch(
+                    'libs.auto_annotate_panel.is_gpu_ready',
+                    return_value=False), mock.patch(
+                        'libs.auto_annotate_panel.build_gpu_setup_command',
+                        return_value=''):
+            self.dialog.refresh_compute_environment()
+            self.wait_for_compute_environment()
+
+        self.assertTrue(self.dialog.gpu_setup_button.isHidden())
+        self.assertIn(
+            'NVIDIA driver details could not be determined',
+            self.dialog.device_status_label.text())
+        self.assertIn(
+            'PyTorch guide', self.dialog.device_status_label.text())
 
     def test_custom_model_accepts_classes_metadata_key(self):
         info = self.valid_model_info()
@@ -169,6 +590,7 @@ class TestAutoAnnotateConfigDialog(TestCase):
                 'libs.auto_annotate_panel.inspect_custom_yolo_model',
                 return_value=self.valid_model_info()):
             self.dialog.prepare(params, True, ['fallback'])
+        self.wait_for_compute_environment()
 
         restored = self.dialog.get_params()
         self.assertEqual(restored['mode'], MODE_CUSTOM_YOLO)
@@ -237,6 +659,7 @@ class TestAutoAnnotateConfigDialog(TestCase):
 
     def test_empty_classes_shows_inline_error_without_closing(self):
         self.dialog.prepare({}, False, [])
+        self.wait_for_compute_environment()
         self.dialog.show()
         self.dialog.apply_button.click()
         self.app.processEvents()
@@ -254,11 +677,13 @@ class TestAutoAnnotateConfigDialog(TestCase):
 
     def test_cancel_and_disable_have_distinct_results(self):
         self.dialog.prepare({'classes': ['person']}, True, [])
+        self.wait_for_compute_environment()
         self.dialog.show()
         self.dialog.cancel_button.click()
         self.assertEqual(self.dialog.result(), QDialog.Rejected)
 
         self.dialog.prepare({'classes': ['person']}, True, [])
+        self.wait_for_compute_environment()
         self.dialog.show()
         self.dialog.disable_button.click()
         self.assertEqual(self.dialog.result(), DISABLE_RESULT)
@@ -267,6 +692,7 @@ class TestAutoAnnotateConfigDialog(TestCase):
 
     def test_batch_annotate_validates_classes_and_has_distinct_result(self):
         self.dialog.prepare({}, False, [])
+        self.wait_for_compute_environment()
         self.dialog.show()
         self.dialog.batch_button.click()
         self.app.processEvents()

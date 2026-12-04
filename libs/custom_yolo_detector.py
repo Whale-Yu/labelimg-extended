@@ -20,6 +20,7 @@ from collections import OrderedDict
 
 DEFAULT_CONFIDENCE_THRESHOLD = 0.25
 DEFAULT_IOU_THRESHOLD = 0.70
+DEFAULT_DEVICE = 'cpu'
 
 _MODEL_CACHE_LIMIT = 2
 _MODEL_CACHE = OrderedDict()
@@ -67,6 +68,16 @@ def _validate_threshold(value, name):
         raise CustomYoloDetectorError(
             '{} must be between 0 and 1.'.format(name))
     return value
+
+
+def _normalise_device(value):
+    value = str(value or DEFAULT_DEVICE).strip().lower()
+    if value in ('cuda', 'cuda:0', 'gpu'):
+        return 'cuda'
+    if value == 'cpu':
+        return 'cpu'
+    raise CustomYoloDetectorError(
+        'Inference device must be "cpu" or "cuda".')
 
 
 def _as_mapping(value):
@@ -300,9 +311,11 @@ def _import_ultralytics():
     return module, yolo_class
 
 
-def _load_cached_payload(model_path):
+def _load_cached_payload(model_path, device=DEFAULT_DEVICE):
     path = _canonical_model_path(model_path)
-    fingerprint = _file_fingerprint(path)
+    device = _normalise_device(device)
+    file_fingerprint = _file_fingerprint(path)
+    fingerprint = file_fingerprint + (device,)
     with _MODEL_CACHE_LOCK:
         cached = _MODEL_CACHE.get(fingerprint)
         if cached is not None:
@@ -310,6 +323,18 @@ def _load_cached_payload(model_path):
             return cached
 
         module, yolo_class = _import_ultralytics()
+        if device == 'cuda':
+            try:
+                torch = importlib.import_module('torch')
+            except (ImportError, OSError) as error:
+                raise CustomYoloDetectorError(
+                    'GPU inference needs a working CUDA-enabled torch '
+                    'installation: {}'.format(error))
+            if not torch.cuda.is_available():
+                raise CustomYoloDetectorError(
+                    'GPU inference was selected, but torch reports that CUDA '
+                    'is unavailable. Select CPU or configure matching CUDA '
+                    'torch and torchvision builds, then restart labelimgx.')
         try:
             model = yolo_class(path)
         except Exception as error:
@@ -318,7 +343,7 @@ def _load_cached_payload(model_path):
 
         # A local file can be replaced while it is being loaded.  Refuse to
         # cache an object whose fingerprint no longer identifies its bytes.
-        if _file_fingerprint(path) != fingerprint:
+        if _file_fingerprint(path) != file_fingerprint:
             raise CustomYoloDetectorError(
                 'Custom YOLO model changed while it was being loaded: '
                 '{}'.format(path))
@@ -353,9 +378,13 @@ def _load_cached_payload(model_path):
             # Backward-compatible alias.  This always describes the installed
             # Ultralytics runtime, never the checkpoint that produced weights.
             'version': runtime_version,
+            'device': device,
         }
 
-        # A replaced checkpoint must not leave the old model resident forever.
+        # A replaced checkpoint or a device switch must not leave another
+        # complete copy of the same model resident in RAM/VRAM.  The app runs
+        # one annotation job at a time, so retaining both CPU and CUDA copies
+        # only increases the chance of an out-of-memory failure.
         stale_keys = [
             key for key in _MODEL_CACHE
             if key[0] == fingerprint[0] and key != fingerprint
@@ -373,6 +402,24 @@ def _clear_model_cache():
     """Clear cached models (primarily useful for tests and controlled reloads)."""
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE.clear()
+
+
+def _cached_payload_for_any_device(model_path):
+    """Return current metadata/model cache for ``model_path``, if present.
+
+    Model inspection is device-independent.  Reusing an already loaded CUDA
+    payload prevents the configuration dialog from loading a second CPU copy
+    merely to display task, class, stride and image-size metadata.
+    """
+    path = _canonical_model_path(model_path)
+    file_fingerprint = _file_fingerprint(path)
+    with _MODEL_CACHE_LOCK:
+        for key in reversed(list(_MODEL_CACHE)):
+            if key[:3] == file_fingerprint:
+                payload = _MODEL_CACHE[key]
+                _MODEL_CACHE.move_to_end(key)
+                return payload
+    return None
 
 
 def _result_image_size(result):
@@ -423,21 +470,24 @@ class CustomYoloDetector(object):
 
     def __init__(self, model_path,
                  confidence_threshold=DEFAULT_CONFIDENCE_THRESHOLD,
-                 iou_threshold=DEFAULT_IOU_THRESHOLD):
+                 iou_threshold=DEFAULT_IOU_THRESHOLD,
+                 device=DEFAULT_DEVICE):
         self.model_path = _canonical_model_path(model_path)
         self.confidence_threshold = _validate_threshold(
             confidence_threshold, 'Confidence threshold')
         self.iou_threshold = _validate_threshold(
             iou_threshold, 'IoU threshold')
+        self.device = _normalise_device(device)
         self._payload = None
 
     def load(self):
-        self._payload = _load_cached_payload(self.model_path)
+        self._payload = _load_cached_payload(self.model_path, self.device)
         return self
 
     @property
     def metadata(self):
-        payload = self._payload or _load_cached_payload(self.model_path)
+        payload = self._payload or _load_cached_payload(
+            self.model_path, self.device)
         imgsz = payload['imgsz']
         if isinstance(imgsz, tuple):
             imgsz = list(imgsz)
@@ -455,6 +505,7 @@ class CustomYoloDetector(object):
             'runtime_version': payload['runtime_version'],
             'checkpoint_version': payload['checkpoint_version'],
             'version': payload['version'],
+            'device': payload['device'],
         }
 
     @property
@@ -477,13 +528,15 @@ class CustomYoloDetector(object):
         if not isinstance(image_path, str) or not os.path.isfile(image_path):
             raise CustomYoloDetectorError(
                 'Image file does not exist: {}'.format(image_path))
-        payload = self._payload or _load_cached_payload(self.model_path)
+        payload = self._payload or _load_cached_payload(
+            self.model_path, self.device)
         self._payload = payload
         kwargs = {
             'source': os.path.abspath(image_path),
             'conf': self.confidence_threshold,
             'iou': self.iou_threshold,
             'verbose': False,
+            'device': ('cuda:0' if self.device == 'cuda' else 'cpu'),
         }
         # Native PyTorch YOLO checkpoints are normally dynamic-input models.
         # Use training metadata when the checkpoint actually provides it;
@@ -566,25 +619,35 @@ class CustomYoloDetector(object):
 
 def _load_model(model_path,
                 confidence_threshold=DEFAULT_CONFIDENCE_THRESHOLD,
-                iou_threshold=DEFAULT_IOU_THRESHOLD):
+                iou_threshold=DEFAULT_IOU_THRESHOLD,
+                device=DEFAULT_DEVICE):
     """Return a loaded detector while reusing the fingerprinted model cache."""
     return CustomYoloDetector(
         model_path,
         confidence_threshold=confidence_threshold,
-        iou_threshold=iou_threshold).load()
+        iou_threshold=iou_threshold,
+        device=device).load()
 
 
 def inspect_custom_yolo_model(model_path):
     """Load a trusted checkpoint and return UI-friendly model metadata."""
-    return _load_model(model_path).metadata
+    payload = _cached_payload_for_any_device(model_path)
+    if payload is None:
+        return _load_model(model_path).metadata
+    detector = CustomYoloDetector(
+        model_path, device=payload.get('device', DEFAULT_DEVICE))
+    detector._payload = payload
+    return detector.metadata
 
 
 def detect_objects(image_path, model_path,
                    confidence_threshold=DEFAULT_CONFIDENCE_THRESHOLD,
-                   iou_threshold=DEFAULT_IOU_THRESHOLD):
+                   iou_threshold=DEFAULT_IOU_THRESHOLD,
+                   device=DEFAULT_DEVICE):
     """Return LabelImg's common ``label/score/box`` detection records."""
     detector = _load_model(
         model_path,
         confidence_threshold=confidence_threshold,
-        iou_threshold=iou_threshold)
+        iou_threshold=iou_threshold,
+        device=device)
     return detector.detect(image_path)

@@ -225,6 +225,10 @@ class MainWindow(QMainWindow, WindowMixin):
             SETTING_AUTO_ANNOTATE_MODE, MODE_ZERO_SHOT))
         if saved_auto_mode not in (MODE_ZERO_SHOT, MODE_CUSTOM_YOLO):
             saved_auto_mode = MODE_ZERO_SHOT
+        saved_auto_device = ustr(settings.get(
+            SETTING_AUTO_ANNOTATE_DEVICE, u'cpu')).lower()
+        if saved_auto_device not in (u'cpu', u'cuda'):
+            saved_auto_device = u'cpu'
         self.auto_annotate_configured = False
         self.auto_annotate_running = False
         self.auto_annotate_cancel_requested = False
@@ -232,6 +236,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.auto_review_pending = False
         self.auto_annotate_params = {
             'mode': saved_auto_mode,
+            'device': saved_auto_device,
             'classes': [],
             'model': saved_auto_model,
             'box_threshold': float(settings.get(
@@ -1048,6 +1053,9 @@ class MainWindow(QMainWindow, WindowMixin):
         mode = ustr(params.get('mode', MODE_ZERO_SHOT))
         if mode not in (MODE_ZERO_SHOT, MODE_CUSTOM_YOLO):
             mode = MODE_ZERO_SHOT
+        device = ustr(params.get('device', u'cpu')).strip().lower()
+        if device not in (u'cpu', u'cuda'):
+            device = u'cpu'
         if mode == MODE_CUSTOM_YOLO:
             raw_classes = params.get('classes', [])
             if isinstance(raw_classes, str):
@@ -1081,6 +1089,7 @@ class MainWindow(QMainWindow, WindowMixin):
             model = u'tiny'
         self.auto_annotate_params = {
             'mode': mode,
+            'device': device,
             'classes': clean_classes,
             'model': model,
             'box_threshold': float(params.get(
@@ -1200,7 +1209,8 @@ class MainWindow(QMainWindow, WindowMixin):
             mode=params.get('mode', MODE_ZERO_SHOT),
             custom_model_path=params.get('custom_model_path', u''),
             confidence_threshold=params.get('confidence_threshold', 0.25),
-            iou_threshold=params.get('iou_threshold', 0.70))
+            iou_threshold=params.get('iou_threshold', 0.70),
+            device=params.get('device', u'cpu'))
         self.auto_annotate_worker.moveToThread(self.auto_annotate_thread)
         self.auto_annotate_thread.started.connect(
             self.auto_annotate_worker.run)
@@ -1339,7 +1349,8 @@ class MainWindow(QMainWindow, WindowMixin):
                 custom_model_path=params.get('custom_model_path', u''),
                 confidence_threshold=params.get(
                     'confidence_threshold', 0.25),
-                iou_threshold=params.get('iou_threshold', 0.70))
+                iou_threshold=params.get('iou_threshold', 0.70),
+                device=params.get('device', u'cpu'))
             batch_worker.moveToThread(batch_thread)
         except Exception as error:
             if batch_worker is not None:
@@ -2657,6 +2668,7 @@ class MainWindow(QMainWindow, WindowMixin):
         if not self.may_continue():
             event.ignore()
             return
+        self.auto_annotate_dialog.shutdown_compute_environment_worker()
         if hasattr(self, 'analysis_page'):
             self.analysis_page.shutdown()
         settings = self.settings
@@ -2702,6 +2714,8 @@ class MainWindow(QMainWindow, WindowMixin):
             self.auto_annotate_params['confidence_threshold']
         settings[SETTING_AUTO_ANNOTATE_IOU_THRESHOLD] = \
             self.auto_annotate_params['iou_threshold']
+        settings[SETTING_AUTO_ANNOTATE_DEVICE] = \
+            self.auto_annotate_params['device']
         settings.save()
 
     def load_recent(self, filename):

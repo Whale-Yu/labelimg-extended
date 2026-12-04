@@ -163,6 +163,7 @@ class TestCustomYoloDetector(TestCase):
         self.assertEqual(predict_kwargs['imgsz'], 512)
         self.assertEqual(predict_kwargs['conf'], 0.31)
         self.assertEqual(predict_kwargs['iou'], 0.70)
+        self.assertEqual(predict_kwargs['device'], 'cpu')
         self.assertFalse(predict_kwargs['verbose'])
         self.assertEqual(detections[0]['label'], 'drone')
 
@@ -268,6 +269,31 @@ class TestCustomYoloDetector(TestCase):
         self.assertIn(os.path.normcase(model_paths[1]), cached_paths)
         self.assertIn(os.path.normcase(model_paths[2]), cached_paths)
 
+    def test_device_switch_evicts_duplicate_and_inspection_reuses_it(self):
+        module = fake_ultralytics_module()
+        available_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: True))
+        with self._patch_ultralytics(module), \
+                mock.patch.dict(sys.modules, {'torch': available_torch}):
+            cpu_info = inspect_custom_yolo_model(self.model_path)
+            self.assertEqual(cpu_info['device'], 'cpu')
+
+            cuda_detector = CustomYoloDetector(
+                self.model_path, device='cuda').load()
+            self.assertEqual(cuda_detector.metadata['device'], 'cuda')
+            self.assertEqual(len(custom_yolo_detector._MODEL_CACHE), 1)
+            cached_key = next(iter(custom_yolo_detector._MODEL_CACHE))
+            self.assertEqual(cached_key[-1], 'cuda')
+
+            # Metadata inspection must reuse the active CUDA payload instead
+            # of loading and retaining another CPU model.
+            inspected_again = inspect_custom_yolo_model(self.model_path)
+
+        self.assertEqual(inspected_again['device'], 'cuda')
+        self.assertEqual(
+            len([call for call in module.calls if call[0] == 'load']), 2)
+        self.assertEqual(len(custom_yolo_detector._MODEL_CACHE), 1)
+
     def test_cuda_nms_backend_mismatch_has_actionable_error(self):
         module = fake_ultralytics_module(
             predict_error=NotImplementedError(
@@ -280,6 +306,31 @@ class TestCustomYoloDetector(TestCase):
         message = str(raised.exception)
         self.assertIn('different backends', message)
         self.assertIn('matching CUDA torchvision', message)
+
+    def test_cuda_device_is_explicit_and_requires_available_runtime(self):
+        module = fake_ultralytics_module()
+        unavailable_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False))
+        with self._patch_ultralytics(module), \
+                mock.patch.dict(sys.modules, {'torch': unavailable_torch}):
+            with self.assertRaises(CustomYoloDetectorError) as raised:
+                CustomYoloDetector(
+                    self.model_path, device='cuda').load()
+        self.assertIn('CUDA is unavailable', str(raised.exception))
+
+        custom_yolo_detector._clear_model_cache()
+        available_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: True))
+        with self._patch_ultralytics(module), \
+                mock.patch.dict(sys.modules, {'torch': available_torch}):
+            detector = CustomYoloDetector(
+                self.model_path, device='cuda').load()
+            detector.detect(self.image_path)
+        predict_kwargs = [
+            call[1] for call in module.calls if call[0] == 'predict'
+        ][0]
+        self.assertEqual(predict_kwargs['device'], 'cuda:0')
+        self.assertEqual(detector.metadata['device'], 'cuda')
 
     def test_invalid_path_extension_and_thresholds_fail_before_import(self):
         with self.assertRaises(CustomYoloDetectorError):
@@ -296,6 +347,8 @@ class TestCustomYoloDetector(TestCase):
             CustomYoloDetector(self.model_path, confidence_threshold=1.1)
         with self.assertRaises(CustomYoloDetectorError):
             CustomYoloDetector(self.model_path, iou_threshold=float('nan'))
+        with self.assertRaises(CustomYoloDetectorError):
+            CustomYoloDetector(self.model_path, device='mps')
 
     def test_inconsistent_ultralytics_results_raise_clear_error(self):
         result = FakeResult(FakeBoxes(

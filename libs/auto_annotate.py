@@ -53,7 +53,7 @@ class AutoAnnotateWorker(QObject):
                  text_threshold=DEFAULT_TEXT_THRESHOLD,
                  model='tiny', mode='zero_shot', custom_model_path='',
                  confidence_threshold=DEFAULT_CONFIDENCE_THRESHOLD,
-                 iou_threshold=DEFAULT_IOU_THRESHOLD):
+                 iou_threshold=DEFAULT_IOU_THRESHOLD, device='cpu'):
         super(AutoAnnotateWorker, self).__init__()
         self.image_path = image_path
         self.classes = list(classes or [])
@@ -64,6 +64,7 @@ class AutoAnnotateWorker(QObject):
         self.custom_model_path = custom_model_path
         self.confidence_threshold = confidence_threshold
         self.iou_threshold = iou_threshold
+        self.device = device
         self._cancel_requested = False
 
     def cancel(self):
@@ -82,11 +83,12 @@ class AutoAnnotateWorker(QObject):
                 detector = _load_custom_yolo_model(
                     self.custom_model_path,
                     confidence_threshold=self.confidence_threshold,
-                    iou_threshold=self.iou_threshold)
+                    iou_threshold=self.iou_threshold,
+                    device=self.device)
             else:
                 self.status.emit(
                     u'Loading zero-shot model (first run downloads weights)…')
-                _load_model(self.model)
+                _load_model(self.model, device=self.device)
                 detector = None
             if self._cancel_requested:
                 self.cancelled.emit()
@@ -99,7 +101,8 @@ class AutoAnnotateWorker(QObject):
                     self.image_path, self.classes,
                     box_threshold=self.box_threshold,
                     text_threshold=self.text_threshold,
-                    model=self.model)
+                    model=self.model,
+                    device=self.device)
             if self._cancel_requested:
                 self.cancelled.emit()
                 return
@@ -128,7 +131,7 @@ class BatchAutoAnnotateWorker(QObject):
                  text_threshold=DEFAULT_TEXT_THRESHOLD,
                  model='tiny', mode='zero_shot', custom_model_path='',
                  confidence_threshold=DEFAULT_CONFIDENCE_THRESHOLD,
-                 iou_threshold=DEFAULT_IOU_THRESHOLD):
+                 iou_threshold=DEFAULT_IOU_THRESHOLD, device='cpu'):
         super(BatchAutoAnnotateWorker, self).__init__()
         self.tasks = list(tasks)
         # ``classes`` are the prompts to detect. ``class_list`` is the stable
@@ -144,6 +147,7 @@ class BatchAutoAnnotateWorker(QObject):
         self.custom_model_path = custom_model_path
         self.confidence_threshold = confidence_threshold
         self.iou_threshold = iou_threshold
+        self.device = device
         self._cancel_requested = False
 
     def cancel(self):
@@ -214,7 +218,8 @@ class BatchAutoAnnotateWorker(QObject):
                 detector = _load_custom_yolo_model(
                     self.custom_model_path,
                     confidence_threshold=self.confidence_threshold,
-                    iou_threshold=self.iou_threshold)
+                    iou_threshold=self.iou_threshold,
+                    device=self.device)
                 self.classes = list(detector.class_names)
                 if not self.classes:
                     raise CustomYoloDetectorError(
@@ -222,7 +227,7 @@ class BatchAutoAnnotateWorker(QObject):
             else:
                 self.status.emit(
                     u'Loading zero-shot model for batch annotation…')
-                _load_model(self.model)
+                _load_model(self.model, device=self.device)
             from PIL import Image
         except (ZeroShotDetectorError, CustomYoloDetectorError) as error:
             self.failed.emit(str(error))
@@ -270,7 +275,8 @@ class BatchAutoAnnotateWorker(QObject):
                         image_path, self.classes,
                         box_threshold=self.box_threshold,
                         text_threshold=self.text_threshold,
-                        model=self.model)
+                        model=self.model,
+                        device=self.device)
                 with Image.open(image_path) as image:
                     image_size = image.size
                 self._write_yolo(

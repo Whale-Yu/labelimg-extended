@@ -76,6 +76,16 @@ immediately validates it and displays its task, classes, stride, and recorded
 training size. The toolbar icon turns purple while a configuration is active;
 reopen the dialog to edit or disable it.
 
+Both modes expose the same ``Inference device`` selector. CPU is always the
+default, including on machines with a GPU; choosing GPU is explicit and is
+remembered for later sessions. The dialog checks NVIDIA hardware, PyTorch CUDA,
+and (for Custom YOLO) torchvision's CUDA NMS separately. Finding a graphics
+card therefore does not incorrectly imply that the Python runtime is ready.
+An unavailable GPU option is disabled rather than silently falling back during
+inference. Detection runs in the background the first time the dialog opens,
+then the result is cached; use ``Refresh`` to recheck without making the
+configuration window unresponsive.
+
 Input size is intentionally not a user setting. When a checkpoint contains an
 ``imgsz`` override, that metadata is used and aligned to the model stride; if
 it is absent, the installed Ultralytics runtime chooses its default. Source
@@ -172,6 +182,14 @@ PyTorch package index before installing Ultralytics; the default PyPI
 torchvision wheel may be CPU-only. Use the selector at https://pytorch.org/ for
 the pair appropriate to the machine.
 
+When a supported NVIDIA configuration is detected but its Python runtime is
+not ready, the Auto Annotate dialog can copy a matching setup command. This is
+deliberately not an in-app installer: replacing PyTorch while its DLLs are
+loaded can corrupt the running environment. Close labelimgx, review and run
+the copied command in the same Python environment, restart the app, then open
+the dialog again. If a safe wheel combination cannot be inferred, follow the
+linked official PyTorch selector instead of forcing an unverified package.
+
 The first run downloads the Grounding DINO weights (~700 MB for ``tiny``)
 from the HuggingFace hub into its cache. If huggingface.co is hard to reach,
 set ``HF_ENDPOINT=https://hf-mirror.com`` before starting the app. Without
@@ -226,13 +244,13 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post25``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post26``
 instead of ``main`` once the tag has been published.
 
 To install the tagged app and Custom YOLO runtime together (after installing a
 matching torch/torchvision pair), use::
 
-    python -m pip install "labelimg-extended[custom-yolo] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post25"
+    python -m pip install "labelimg-extended[custom-yolo] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post26"
 
 The project is based on the archived `HumanSignal/labelImg
 <https://github.com/HumanSignal/labelImg>`_ repository and retains its MIT

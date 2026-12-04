@@ -25,4 +25,5 @@ SETTING_AUTO_ANNOTATE_CUSTOM_MODEL_PATH = 'autoAnnotate/customModelPath'
 SETTING_AUTO_ANNOTATE_CONFIDENCE_THRESHOLD = \
     'autoAnnotate/confidenceThreshold'
 SETTING_AUTO_ANNOTATE_IOU_THRESHOLD = 'autoAnnotate/iouThreshold'
+SETTING_AUTO_ANNOTATE_DEVICE = 'autoAnnotate/device'
 DEFAULT_ENCODING = 'utf-8'

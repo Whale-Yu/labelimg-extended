@@ -1,6 +1,23 @@
 History
 =======
 
+1.8.6.post26
+------------
+
+* Added an explicit CPU/GPU inference selector shared by Zero-shot Detection
+  and Custom YOLO. CPU remains the default, the selected device is persisted,
+  and single-image and batch workers use the same setting without silently
+  falling back to another device.
+* Added asynchronous, read-only NVIDIA, PyTorch CUDA, and torchvision CUDA-NMS
+  checks. The dialog distinguishes detected hardware from a usable runtime,
+  caches the result, offers an explicit refresh, and enables GPU only when the
+  selected backend is actually ready.
+* Added a copy-only GPU setup action for supported configurations. It never
+  changes packages inside the running application; users close labelimgx, run
+  the version-matched command, restart, and let the dialog recheck readiness.
+* Bounded detector caches and evicted the inactive CPU/GPU copy of the same
+  model so switching devices does not keep duplicate large weights resident.
+
 1.8.6.post25
 ------------
 

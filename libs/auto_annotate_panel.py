@@ -4,17 +4,17 @@
 import os
 
 try:
-    from PyQt5.QtCore import Qt, pyqtSignal
+    from PyQt5.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
     from PyQt5.QtWidgets import (
-        QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-        QFormLayout, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
-        QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+        QApplication, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox,
+        QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+        QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 except ImportError:
-    from PyQt4.QtCore import Qt, pyqtSignal
+    from PyQt4.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
     from PyQt4.QtGui import (
-        QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-        QFormLayout, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
-        QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+        QApplication, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox,
+        QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+        QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 from libs.zero_shot_detector import (
     DEFAULT_BOX_THRESHOLD, DEFAULT_MODEL, DEFAULT_TEXT_THRESHOLD,
@@ -33,12 +33,37 @@ except ImportError:
             inspector
         return inspector(model_path)
 
+try:
+    from libs.compute_device import (
+        build_gpu_setup_command, detect_compute_environment,
+        is_gpu_ready)
+except ImportError:
+    # Keep the dialog usable during source upgrades where this helper has not
+    # been installed yet.  This fallback deliberately exposes CPU only.
+    def detect_compute_environment():
+        return {
+            'cuda_ready': False,
+            'custom_yolo_cuda_ready': False,
+            'nvidia_gpu_detected': False,
+            'gpu_name': u'',
+            'guide_url': u'',
+            'status': u'GPU check unavailable; CPU will be used.',
+        }
+
+    def is_gpu_ready(_info, _mode):
+        return False
+
+    def build_gpu_setup_command(_info, _mode):
+        return u''
+
 
 DISABLE_RESULT = 2
 BATCH_RESULT = 3
 
 MODE_ZERO_SHOT = 'zero_shot'
 MODE_CUSTOM_YOLO = 'custom_yolo'
+DEVICE_CPU = 'cpu'
+DEVICE_CUDA = 'cuda'
 DEFAULT_CONFIDENCE_THRESHOLD = 0.25
 DEFAULT_IOU_THRESHOLD = 0.70
 
@@ -86,6 +111,26 @@ class _ConfigurationAwareButton(QPushButton):
         self._configuration_enabled = bool(enabled)
         QPushButton.setEnabled(
             self, self._context_enabled and self._configuration_enabled)
+
+
+class _ComputeEnvironmentWorker(QObject):
+    """Run the read-only hardware/runtime probe outside the GUI thread."""
+
+    finished = pyqtSignal(object)
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            environment = detect_compute_environment()
+        except Exception:
+            environment = {
+                'status': u'GPU check failed; CPU will be used.',
+            }
+        if not isinstance(environment, dict):
+            environment = {
+                'status': u'GPU check failed; CPU will be used.',
+            }
+        self.finished.emit(environment)
 
 
 def _ordered_model_names(value):
@@ -160,6 +205,13 @@ class AutoAnnotateConfigDialog(QDialog):
         self._custom_model_validated_path = u''
         self._custom_model_classes = []
         self._custom_model_info = None
+        self._compute_environment = None
+        self._compute_environment_thread = None
+        self._compute_environment_worker = None
+        self._compute_check_running = False
+        self._compute_refresh_pending = False
+        self._pending_device_restore = None
+        self._gpu_setup_command = u''
         self.setWindowTitle(u'AI Pre-annotator Configuration')
         self.setModal(True)
         self.setMinimumWidth(560)
@@ -193,14 +245,15 @@ class AutoAnnotateConfigDialog(QDialog):
         self.zero_shot_button.setCheckable(True)
         self.zero_shot_button.setChecked(True)
         self.zero_shot_button.clicked.connect(
-            lambda _checked=False: self._set_mode(MODE_ZERO_SHOT))
+            lambda _checked=False: self._set_mode_from_ui(MODE_ZERO_SHOT))
         self.custom_model_button = QPushButton(u'Custom YOLO Model')
         self.custom_model_button.setObjectName(u'modeButton')
         self.custom_model_button.setCheckable(True)
         self.custom_model_button.setToolTip(
             u'Use a trusted Ultralytics YOLO detection .pt model')
         self.custom_model_button.clicked.connect(
-            lambda _checked=False: self._set_mode(MODE_CUSTOM_YOLO))
+            lambda _checked=False: self._set_mode_from_ui(
+                MODE_CUSTOM_YOLO))
         self.mode_button_group = QButtonGroup(self)
         self.mode_button_group.setExclusive(True)
         self.mode_button_group.addButton(self.zero_shot_button)
@@ -317,6 +370,42 @@ class AutoAnnotateConfigDialog(QDialog):
         self.mode_stack.addWidget(self.zero_shot_page)
         self.mode_stack.addWidget(self.custom_model_page)
 
+        self.device_combo = QComboBox()
+        self.device_combo.addItem(u'CPU (default)', DEVICE_CPU)
+        self.device_combo.addItem(u'GPU (CUDA)', DEVICE_CUDA)
+        self.device_combo.activated.connect(
+            self._device_selected_by_user)
+        self.device_status_label = QLabel()
+        self.device_status_label.setWordWrap(True)
+        self.device_status_label.setOpenExternalLinks(True)
+        self.device_status_label.setStyleSheet(u'color: #64748b;')
+        self.gpu_setup_button = QPushButton(u'Copy GPU Setup Command')
+        self.gpu_setup_button.setToolTip(
+            u'Copy the setup command; labelimgx will not run it')
+        self.gpu_setup_button.setVisible(False)
+        self.gpu_setup_button.clicked.connect(
+            self.copy_gpu_setup_command)
+        self.device_refresh_button = QPushButton(u'Refresh')
+        self.device_refresh_button.setToolTip(
+            u'Recheck GPU and CUDA availability')
+        self.device_refresh_button.clicked.connect(
+            lambda _checked=False: self.refresh_compute_environment(
+                force=True))
+
+        device_container = QWidget()
+        device_layout = QHBoxLayout(device_container)
+        device_layout.setContentsMargins(0, 0, 0, 0)
+        device_layout.setSpacing(6)
+        device_layout.addWidget(self.device_combo, 1)
+        device_layout.addWidget(self.device_refresh_button)
+        device_layout.addWidget(self.gpu_setup_button)
+        device_fields_layout = QFormLayout()
+        device_fields_layout.setContentsMargins(0, 0, 0, 0)
+        device_fields_layout.setLabelAlignment(
+            Qt.AlignLeft | Qt.AlignVCenter)
+        device_fields_layout.addRow(u'Inference device', device_container)
+        device_fields_layout.addRow(u'', self.device_status_label)
+
         self.disable_button = QPushButton(u'Disable')
         self.disable_button.setObjectName(u'disableButton')
         self.disable_button.setToolTip(
@@ -330,8 +419,7 @@ class AutoAnnotateConfigDialog(QDialog):
         self.apply_button = QPushButton(u'Apply')
         self.apply_button.setObjectName(u'applyButton')
         self.apply_button.setDefault(True)
-        self.disable_button.clicked.connect(
-            lambda: self.done(DISABLE_RESULT))
+        self.disable_button.clicked.connect(self._disable)
         self.cancel_button.clicked.connect(self.reject)
         self.batch_button.clicked.connect(self._batch)
         self.apply_button.clicked.connect(self._apply)
@@ -350,9 +438,14 @@ class AutoAnnotateConfigDialog(QDialog):
         layout.addWidget(mode_label)
         layout.addLayout(mode_layout)
         layout.addWidget(self.mode_stack)
+        layout.addLayout(device_fields_layout)
         layout.addSpacing(6)
         layout.addLayout(buttons_layout)
         self._set_mode(MODE_ZERO_SHOT, validate_custom=False)
+        application = QApplication.instance()
+        if application is not None:
+            application.aboutToQuit.connect(
+                self.shutdown_compute_environment_worker)
 
     @staticmethod
     def _normalise_classes(value):
@@ -370,6 +463,182 @@ class AutoAnnotateConfigDialog(QDialog):
             return MODE_CUSTOM_YOLO
         return MODE_ZERO_SHOT
 
+    def _gpu_ready_for_current_mode(self):
+        environment = (self._compute_environment
+                       if isinstance(self._compute_environment, dict)
+                       else {})
+        try:
+            return bool(is_gpu_ready(
+                environment, self.current_mode()))
+        except Exception:
+            if self.current_mode() == MODE_CUSTOM_YOLO:
+                return bool(environment.get(
+                    'custom_yolo_cuda_ready', False))
+            return bool(environment.get('cuda_ready', False))
+
+    def _set_device_option_enabled(self, device, enabled):
+        index = self.device_combo.findData(device)
+        if index < 0:
+            return
+        item_getter = getattr(self.device_combo.model(), 'item', None)
+        if item_getter is not None:
+            item = item_getter(index)
+            if item is not None:
+                item.setEnabled(bool(enabled))
+
+    def _set_selected_device(self, device):
+        device = DEVICE_CUDA if device == DEVICE_CUDA else DEVICE_CPU
+        if device == DEVICE_CUDA and not self._gpu_ready_for_current_mode():
+            device = DEVICE_CPU
+        index = self.device_combo.findData(device)
+        if index >= 0:
+            self.device_combo.setCurrentIndex(index)
+
+    def refresh_compute_environment(self, force=False,
+                                    requested_device=None):
+        """Start a cached or forced device probe without blocking the GUI."""
+        if requested_device is not None:
+            requested_device = (DEVICE_CUDA
+                                if requested_device == DEVICE_CUDA
+                                else DEVICE_CPU)
+        if isinstance(self._compute_environment, dict) and not force:
+            self._update_device_controls()
+            if requested_device is not None:
+                self._set_selected_device(requested_device)
+            return
+
+        thread = self._compute_environment_thread
+        if thread is not None:
+            if requested_device is not None:
+                self._pending_device_restore = requested_device
+            if force:
+                self._compute_refresh_pending = True
+            return
+
+        if requested_device is None:
+            requested_device = self.device_combo.currentData()
+        self._pending_device_restore = (
+            DEVICE_CUDA if requested_device == DEVICE_CUDA else DEVICE_CPU)
+        self._compute_check_running = True
+        self.device_refresh_button.setEnabled(False)
+        self._update_device_controls()
+        self._update_configuration_buttons()
+
+        application = QApplication.instance()
+        thread = QThread(application)
+        worker = _ComputeEnvironmentWorker()
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._compute_environment_detected)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(self._compute_environment_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        self._compute_environment_thread = thread
+        self._compute_environment_worker = worker
+        thread.start()
+
+    def _compute_environment_detected(self, environment):
+        self._compute_environment = environment
+        self._compute_check_running = False
+        requested_device = self._pending_device_restore
+        self._pending_device_restore = None
+        self._update_device_controls()
+        if requested_device is not None:
+            self._set_selected_device(requested_device)
+        self._update_configuration_buttons()
+
+    def _compute_environment_thread_finished(self):
+        self._compute_environment_worker = None
+        self._compute_environment_thread = None
+        self.device_refresh_button.setEnabled(True)
+        if self._compute_refresh_pending:
+            self._compute_refresh_pending = False
+            self.refresh_compute_environment(force=True)
+
+    def shutdown_compute_environment_worker(self):
+        """Wait for an in-flight probe before QApplication is destroyed."""
+        self._compute_refresh_pending = False
+        thread = self._compute_environment_thread
+        if thread is not None and thread.isRunning():
+            thread.quit()
+            thread.wait()
+
+    def _update_device_controls(self):
+        if self._compute_check_running:
+            self._set_device_option_enabled(DEVICE_CUDA, False)
+            self._set_selected_device(DEVICE_CPU)
+            self._gpu_setup_command = u''
+            self.gpu_setup_button.setVisible(False)
+            self.device_status_label.setText(
+                u'Checking GPU environment…')
+            return
+
+        if not isinstance(self._compute_environment, dict):
+            self._set_device_option_enabled(DEVICE_CUDA, False)
+            self._set_selected_device(DEVICE_CPU)
+            self._gpu_setup_command = u''
+            self.gpu_setup_button.setVisible(False)
+            self.device_status_label.setText(
+                u'GPU availability is checked when this dialog opens.')
+            return
+
+        gpu_ready = self._gpu_ready_for_current_mode()
+        self._set_device_option_enabled(DEVICE_CUDA, gpu_ready)
+        if (self.device_combo.currentData() == DEVICE_CUDA and
+                not gpu_ready):
+            self._set_selected_device(DEVICE_CPU)
+
+        nvidia_detected = bool(self._compute_environment.get(
+            'nvidia_gpu_detected', False))
+        gpu_name = _as_text(
+            self._compute_environment.get('gpu_name', u'')).strip()
+        self._gpu_setup_command = u''
+        if nvidia_detected and not gpu_ready:
+            try:
+                self._gpu_setup_command = _as_text(
+                    build_gpu_setup_command(
+                        self._compute_environment,
+                        self.current_mode())).strip()
+            except Exception:
+                self._gpu_setup_command = u''
+
+        if gpu_ready:
+            self.device_status_label.setText(
+                u'GPU ready{}.'.format(
+                    u': {}'.format(gpu_name) if gpu_name else u''))
+        else:
+            status = _as_text(
+                self._compute_environment.get('status', u'')).strip()
+            if not status:
+                status = (u'GPU detected; CUDA support is not ready.'
+                          if nvidia_detected else
+                          u'No NVIDIA GPU detected; CPU will be used.')
+            guide_url = _as_text(
+                self._compute_environment.get('guide_url', u'')).strip()
+            if guide_url and (not nvidia_detected or
+                              not self._gpu_setup_command):
+                status += u' <a href="{}">PyTorch guide</a>'.format(
+                    guide_url)
+            self.device_status_label.setText(status)
+
+        self.gpu_setup_button.setVisible(bool(self._gpu_setup_command))
+
+    def copy_gpu_setup_command(self, _checked=False):
+        """Copy setup instructions; never mutate the live environment."""
+        if not self._gpu_setup_command:
+            return
+        QApplication.clipboard().setText(self._gpu_setup_command)
+        self.device_status_label.setText(
+            u'GPU setup command copied. Close labelimgx before running it.')
+
+    def _device_selected_by_user(self, _value=None):
+        self._pending_device_restore = None
+
+    def _set_mode_from_ui(self, mode):
+        self._pending_device_restore = None
+        self._set_mode(mode)
+
     def _set_mode(self, mode, validate_custom=True):
         custom_mode = mode == MODE_CUSTOM_YOLO
         self.zero_shot_button.setChecked(not custom_mode)
@@ -386,12 +655,14 @@ class AutoAnnotateConfigDialog(QDialog):
             self._show_custom_model_error(
                 u'Select a trusted Ultralytics YOLO .pt model.')
         self._update_configuration_buttons()
+        self._update_device_controls()
 
     def _update_configuration_buttons(self):
         valid = (self.current_mode() == MODE_ZERO_SHOT or
                  self._custom_model_valid)
-        self.apply_button.setEnabled(valid)
-        self.batch_button.set_configuration_enabled(valid)
+        actions_enabled = valid and not self._compute_check_running
+        self.apply_button.setEnabled(actions_enabled)
+        self.batch_button.set_configuration_enabled(actions_enabled)
 
     def _browse_custom_model(self, _checked=False):
         current_path = _as_text(self.custom_model_path_edit.text())
@@ -591,6 +862,8 @@ class AutoAnnotateConfigDialog(QDialog):
         if mode not in (MODE_ZERO_SHOT, MODE_CUSTOM_YOLO):
             mode = MODE_ZERO_SHOT
         self._set_mode(mode, validate_custom=True)
+        self.refresh_compute_environment(
+            requested_device=params.get('device', DEVICE_CPU))
         self._clear_classes_error()
         self.setResult(QDialog.Rejected)
 
@@ -609,6 +882,7 @@ class AutoAnnotateConfigDialog(QDialog):
                 self.custom_model_path_edit.text()),
             'confidence_threshold': self.confidence_threshold_spin.value(),
             'iou_threshold': self.iou_threshold_spin.value(),
+            'device': self.device_combo.currentData(),
         }
 
     def _clear_classes_error(self, _text=None):
@@ -636,12 +910,23 @@ class AutoAnnotateConfigDialog(QDialog):
     def _apply(self):
         if not self._validate_active_configuration():
             return
+        self._pending_device_restore = None
         self.accept()
 
     def _batch(self):
         if not self._validate_active_configuration():
             return
+        self._pending_device_restore = None
         self.done(BATCH_RESULT)
+
+    def _disable(self, _checked=False):
+        self._pending_device_restore = None
+        self.done(DISABLE_RESULT)
+
+    def reject(self):
+        self._pending_device_restore = None
+        self._compute_refresh_pending = False
+        super(AutoAnnotateConfigDialog, self).reject()
 
 
 class BatchAnnotateProgressDialog(QDialog):

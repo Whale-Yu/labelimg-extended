@@ -83,7 +83,7 @@ class TestAutoAnnotateWorker(TestCase):
         self.addCleanup(
             lambda: setattr(auto_annotate, 'detect_objects', original))
         original_load = auto_annotate._load_model
-        auto_annotate._load_model = lambda model: None
+        auto_annotate._load_model = lambda model, device='cpu': None
         self.addCleanup(
             lambda: setattr(auto_annotate, '_load_model', original_load))
 
@@ -106,7 +106,7 @@ class TestAutoAnnotateWorker(TestCase):
         self.addCleanup(
             lambda: setattr(auto_annotate, 'detect_objects', original))
         original_load = auto_annotate._load_model
-        auto_annotate._load_model = lambda model: None
+        auto_annotate._load_model = lambda model, device='cpu': None
         self.addCleanup(
             lambda: setattr(auto_annotate, '_load_model', original_load))
 
@@ -139,7 +139,8 @@ class TestAutoAnnotateWorker(TestCase):
             worker.run()
 
         load_model.assert_called_once_with(
-            'trusted.pt', confidence_threshold=0.37, iou_threshold=0.61)
+            'trusted.pt', confidence_threshold=0.37, iou_threshold=0.61,
+            device='cpu')
         detector.detect.assert_called_once_with('image.jpg')
         self.assertEqual(finished, [[DETECTIONS[0]]])
         self.assertEqual(failures, [])
@@ -271,7 +272,7 @@ class TestBatchAutoAnnotateWorker(TestCase):
 
             load_model.assert_called_once_with(
                 'trusted.pt', confidence_threshold=0.31,
-                iou_threshold=0.64)
+                iou_threshold=0.64, device='cpu')
             detector.detect.assert_called_once_with(image_path)
             self.assertEqual(len(finished), 1)
             self.assertEqual(finished[0]['failed'], [])
@@ -373,6 +374,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         # saved classes.txt is deterministic in the assertions below.
         self.win.label_hist[:] = ['target']
         self.auto_params = {
+            'device': 'cpu',
             'classes': ['person', 'dog'],
             'model': 'tiny',
             'box_threshold': 0.35,
@@ -382,6 +384,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             self.win.apply_auto_annotate_config(self.auto_params))
 
     def _close_window(self):
+        self.win.auto_annotate_dialog.shutdown_compute_environment_worker()
         self.win.set_clean()
         self.win.close()
 
@@ -416,6 +419,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
             stream.write(b'trusted-test-checkpoint')
         return {
             'mode': 'custom_yolo',
+            'device': 'cpu',
             'classes': ['Fixed_Wing_UAV'],
             'model': 'tiny',
             'box_threshold': 0.35,
@@ -470,6 +474,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
 
     def test_main_window_routes_custom_yolo_batch_config(self):
         params = self._custom_params()
+        params['device'] = 'cuda'
         self.assertTrue(self.win.apply_auto_annotate_config(params))
         self.win.m_img_list = [self.image_path]
 
@@ -510,6 +515,7 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
                          params['custom_model_path'])
         self.assertEqual(kwargs['confidence_threshold'], 0.33)
         self.assertEqual(kwargs['iou_threshold'], 0.62)
+        self.assertEqual(kwargs['device'], 'cuda')
         self.assertTrue(is_pending(os.path.join(self.label_dir, 'a.txt')))
 
     def test_detection_becomes_editable_pending_then_image_is_approved(self):
@@ -986,6 +992,14 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
     def test_batch_dialog_result_applies_settings_and_starts_batch(self):
         self.win.m_img_list = [self.image_path]
         dialog = self.win.auto_annotate_dialog
+        # This test covers MainWindow result routing, not the asynchronous
+        # hardware probe.  Seed a completed CPU-only check so the mocked
+        # exec_ cannot return before the real dialog would enable its actions.
+        dialog._compute_environment = {
+            'cuda_ready': False,
+            'custom_yolo_cuda_ready': False,
+            'nvidia_gpu_detected': False,
+        }
         with mock.patch.object(
                 dialog, 'exec_', return_value=dialog.BATCH_RESULT), \
                 mock.patch.object(

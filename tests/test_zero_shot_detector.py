@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 from unittest import TestCase
 from unittest import mock
 
@@ -105,7 +106,13 @@ def _install_fake_detector(test_case, batches):
     }
     test_case._original_load_model = zero_shot_detector._load_model
     test_case._original_pil = sys.modules.get('PIL')
-    zero_shot_detector._load_model = lambda _key: cached
+    test_case._fake_load_calls = []
+
+    def fake_load(_key, device='cpu'):
+        test_case._fake_load_calls.append((_key, device))
+        return cached
+
+    zero_shot_detector._load_model = fake_load
     sys.modules['PIL'] = _FakePilModule
     test_case.addCleanup(test_case._restore_real_detector)
     return processor
@@ -191,6 +198,153 @@ class TestMissingDependencies(TestCase):
 
 
 class TestModelLoading(TestCase):
+
+    def setUp(self):
+        zero_shot_detector._MODEL_CACHE.clear()
+
+    def tearDown(self):
+        zero_shot_detector._MODEL_CACHE.clear()
+
+    @staticmethod
+    def _fake_runtime(cuda_available=True):
+        torch_module = types.ModuleType('torch')
+
+        class FakeCuda:
+            @staticmethod
+            def is_available():
+                return cuda_available
+
+        torch_module.cuda = FakeCuda()
+        torch_module.device = lambda name: 'torch-device:' + name
+
+        transformers_module = types.ModuleType('transformers')
+
+        class FakeProcessor:
+            calls = []
+
+            @classmethod
+            def from_pretrained(cls, model_id):
+                cls.calls.append(model_id)
+                return object()
+
+        class FakeConfig:
+            pass
+
+        class FakeAutoModel:
+            pass
+
+        transformers_module.AutoProcessor = FakeProcessor
+        transformers_module.AutoConfig = FakeConfig
+        transformers_module.AutoModelForZeroShotObjectDetection = FakeAutoModel
+
+        class LoadedModel:
+            def __init__(self):
+                self.devices = []
+                self.evaluated = False
+
+            def to(self, device):
+                self.devices.append(device)
+                return self
+
+            def eval(self):
+                self.evaluated = True
+
+        loaded_models = []
+
+        def load_model(*_args, **_kwargs):
+            model = LoadedModel()
+            loaded_models.append(model)
+            return model
+
+        return (torch_module, transformers_module, FakeProcessor,
+                loaded_models, load_model)
+
+    def test_default_device_is_cpu_and_switch_evicts_other_device(self):
+        (torch_module, transformers_module, _processor, loaded_models,
+         load_model) = self._fake_runtime(cuda_available=True)
+        with mock.patch.dict(
+                sys.modules,
+                {'torch': torch_module, 'transformers': transformers_module}), \
+                mock.patch.object(
+                    zero_shot_detector, 'missing_dependencies',
+                    return_value=[]), \
+                mock.patch.object(
+                    zero_shot_detector, '_load_pretrained_detection_model',
+                    side_effect=load_model):
+            cpu_first = zero_shot_detector._load_model('tiny')
+            cpu_second = zero_shot_detector._load_model('tiny', 'cpu')
+            cuda_model = zero_shot_detector._load_model('tiny', 'cuda')
+            self.assertEqual(
+                list(zero_shot_detector._MODEL_CACHE),
+                [('tiny', 'cuda')])
+            cpu_after_switch = zero_shot_detector._load_model('tiny', 'cpu')
+
+        self.assertIs(cpu_first, cpu_second)
+        self.assertIsNot(cpu_first, cuda_model)
+        self.assertIsNot(cpu_first, cpu_after_switch)
+        self.assertEqual(cpu_first['device'], 'torch-device:cpu')
+        self.assertEqual(cuda_model['device'], 'torch-device:cuda')
+        self.assertEqual(cpu_after_switch['device'], 'torch-device:cpu')
+        self.assertEqual(len(loaded_models), 3)
+        self.assertEqual(
+            list(zero_shot_detector._MODEL_CACHE), [('tiny', 'cpu')])
+
+    def test_cache_is_lru_and_never_exceeds_capacity(self):
+        (torch_module, transformers_module, _processor, loaded_models,
+         load_model) = self._fake_runtime(cuda_available=True)
+        with mock.patch.dict(
+                sys.modules,
+                {'torch': torch_module, 'transformers': transformers_module}), \
+                mock.patch.dict(
+                    zero_shot_detector.ZERO_SHOT_MODELS,
+                    {'medium': 'example/grounding-dino-medium'}), \
+                mock.patch.object(
+                    zero_shot_detector, 'missing_dependencies',
+                    return_value=[]), \
+                mock.patch.object(
+                    zero_shot_detector, '_load_pretrained_detection_model',
+                    side_effect=load_model):
+            zero_shot_detector._load_model('tiny')
+            zero_shot_detector._load_model('base')
+            zero_shot_detector._load_model('tiny')  # Refresh its LRU age.
+            zero_shot_detector._load_model('medium')
+
+        self.assertEqual(
+            list(zero_shot_detector._MODEL_CACHE),
+            [('tiny', 'cpu'), ('medium', 'cpu')])
+        self.assertLessEqual(
+            len(zero_shot_detector._MODEL_CACHE),
+            zero_shot_detector._MODEL_CACHE_LIMIT)
+        self.assertEqual(len(loaded_models), 3)
+
+    def test_cuda_unavailable_is_clear_and_does_not_download_weights(self):
+        (torch_module, transformers_module, processor, _loaded_models,
+         load_model) = self._fake_runtime(cuda_available=False)
+        with mock.patch.dict(
+                sys.modules,
+                {'torch': torch_module, 'transformers': transformers_module}), \
+                mock.patch.object(
+                    zero_shot_detector, 'missing_dependencies',
+                    return_value=[]), \
+                mock.patch.object(
+                    zero_shot_detector, '_load_pretrained_detection_model',
+                    side_effect=load_model):
+            with self.assertRaises(
+                    zero_shot_detector.ZeroShotDetectorError) as raised:
+                zero_shot_detector._load_model('tiny', 'cuda')
+
+        self.assertIn('cannot access a CUDA GPU', str(raised.exception))
+        self.assertEqual(processor.calls, [])
+        self.assertEqual(zero_shot_detector._MODEL_CACHE, {})
+
+    def test_rejects_unknown_device_before_loading_dependencies(self):
+        with mock.patch.object(
+                zero_shot_detector, 'missing_dependencies') as missing:
+            with self.assertRaises(
+                    zero_shot_detector.ZeroShotDetectorError) as raised:
+                zero_shot_detector._load_model('tiny', 'auto')
+        self.assertIn('Choose CPU or CUDA', str(raised.exception))
+        missing.assert_not_called()
 
     def test_application_import_does_not_load_ai_dependencies(self):
         script = (
@@ -385,6 +539,24 @@ class TestDetectObjects(TestCase):
 
         self.assertEqual(len(detections), 1)
         self.assertEqual(detections[0]['label'], 'person')
+
+    def test_forwards_explicit_device_to_model_loader(self):
+        _install_fake_detector(self, [(
+            'a person .',
+            {
+                'boxes': [[1, 1, 40, 40]],
+                'scores': [0.80],
+                'text_labels': ['a person'],
+            },
+        )])
+        with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as temp:
+            image_path = temp.name
+        self.addCleanup(os.remove, image_path)
+
+        zero_shot_detector.detect_objects(
+            image_path, ['person'], device='cuda')
+
+        self.assertEqual(self._fake_load_calls, [('tiny', 'cuda')])
 
     def test_rejects_missing_image_and_empty_classes(self):
         with self.assertRaises(zero_shot_detector.ZeroShotDetectorError):

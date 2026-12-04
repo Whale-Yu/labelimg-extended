@@ -21,6 +21,7 @@ import inspect
 import os
 import shutil
 import threading
+from collections import OrderedDict
 
 # Model weights on the HuggingFace hub. The first run downloads them
 # into the local HF cache (~/.cache/huggingface by default).
@@ -48,12 +49,55 @@ _INSTALL_HINT = (
     '    python -m pip install torch "transformers==4.41.2" pillow'
 )
 
-_MODEL_CACHE = {}
+_MODEL_CACHE_LIMIT = 2
+_MODEL_CACHE = OrderedDict()
 _MODEL_CACHE_LOCK = threading.Lock()
 
 
 class ZeroShotDetectorError(Exception):
     """User-facing detection failure (missing deps, bad input, ...)."""
+
+
+def _normalize_device(device):
+    """Return the supported explicit inference device name.
+
+    Auto-annotation defaults to CPU for predictable behavior.  GPU use must be
+    an explicit ``cuda`` choice so a machine with CUDA does not silently change
+    performance or memory usage between runs.
+    """
+    if not isinstance(device, str):
+        raise ZeroShotDetectorError(
+            'Inference device must be "cpu" or "cuda".')
+    normalized = device.strip().lower()
+    if normalized not in ('cpu', 'cuda'):
+        raise ZeroShotDetectorError(
+            'Unknown inference device "{}". Choose CPU or CUDA.'.format(
+                device))
+    return normalized
+
+
+def _store_cached_model(cache_key, cached):
+    """Store one model in the bounded LRU cache.
+
+    A model may only remain resident on one device. Dropping references is
+    enough for Python/PyTorch to reclaim an unused model; deliberately avoid
+    process-wide CUDA cache clearing because another inference may be active.
+    The caller must hold ``_MODEL_CACHE_LOCK``.
+    """
+    model_key, _device = cache_key
+    stale_keys = [
+        key for key in _MODEL_CACHE
+        if key[0] == model_key and key != cache_key
+    ]
+    for stale_key in stale_keys:
+        evicted = _MODEL_CACHE.pop(stale_key)
+        del evicted
+
+    _MODEL_CACHE[cache_key] = cached
+    _MODEL_CACHE.move_to_end(cache_key)
+    while len(_MODEL_CACHE) > _MODEL_CACHE_LIMIT:
+        _old_key, evicted = _MODEL_CACHE.popitem(last=False)
+        del evicted
 
 
 def missing_dependencies():
@@ -197,19 +241,22 @@ def match_class(phrase, clean_classes):
     return longest[0] if len(longest) == 1 else None
 
 
-def _load_model(model_key):
+def _load_model(model_key, device='cpu'):
     """Load (and cache) the Grounding DINO model and processor.
 
     Heavy imports happen here so importing this module stays cheap.
     """
+    device = _normalize_device(device)
     model_id = ZERO_SHOT_MODELS.get(model_key)
     if model_id is None:
         raise ZeroShotDetectorError(
             'Unknown model "{}". Choose from: {}'.format(
                 model_key, ', '.join(sorted(ZERO_SHOT_MODELS))))
+    cache_key = (model_key, device)
     with _MODEL_CACHE_LOCK:
-        cached = _MODEL_CACHE.get(model_key)
+        cached = _MODEL_CACHE.get(cache_key)
         if cached is not None:
+            _MODEL_CACHE.move_to_end(cache_key)
             return cached
         missing = missing_dependencies()
         if missing:
@@ -225,6 +272,11 @@ def _load_model(model_key):
             raise ZeroShotDetectorError(
                 'Failed to import detection dependencies ({}). {}'.format(
                     error, _INSTALL_HINT))
+        if device == 'cuda' and not torch.cuda.is_available():
+            raise ZeroShotDetectorError(
+                'CUDA inference was selected, but PyTorch cannot access a '
+                'CUDA GPU. Select CPU or install a CUDA-enabled PyTorch build '
+                'that matches the NVIDIA driver, then restart labelimgx.')
         try:
             processor = AutoProcessor.from_pretrained(model_id)
             model = _load_pretrained_detection_model(
@@ -236,17 +288,21 @@ def _load_model(model_key):
                 'HF_ENDPOINT=https://hf-mirror.com before starting '
                 'the app to download weights from a mirror.'.format(
                     model_id, error))
-        device = torch.device(
-            'cuda' if torch.cuda.is_available() else 'cpu')
-        model = model.to(device)
-        model.eval()
+        torch_device = torch.device(device)
+        try:
+            model = model.to(torch_device)
+            model.eval()
+        except Exception as error:
+            raise ZeroShotDetectorError(
+                'Could not initialize the zero-shot model on {}: {}'.format(
+                    device.upper(), error))
         cached = {
             'processor': processor,
             'model': model,
-            'device': device,
+            'device': torch_device,
             'torch': torch,
         }
-        _MODEL_CACHE[model_key] = cached
+        _store_cached_model(cache_key, cached)
         return cached
 
 
@@ -304,7 +360,7 @@ def _run_batch(cached, image, caption, box_threshold, text_threshold):
 
 def detect_objects(image_path, classes, box_threshold=DEFAULT_BOX_THRESHOLD,
                    text_threshold=DEFAULT_TEXT_THRESHOLD,
-                   model=DEFAULT_MODEL):
+                   model=DEFAULT_MODEL, device='cpu'):
     """Detect objects on one image with Grounding DINO.
 
     Returns a list of detections sorted by score (best first):
@@ -323,7 +379,7 @@ def detect_objects(image_path, classes, box_threshold=DEFAULT_BOX_THRESHOLD,
             'No class prompts given. Enter at least one class name to '
             'search for, e.g. "person, car".')
 
-    cached = _load_model(model)
+    cached = _load_model(model, device=device)
     try:
         from PIL import Image
     except ImportError as error:
