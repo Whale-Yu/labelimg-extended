@@ -64,16 +64,24 @@ This initial implementation intentionally covers YOLO object detection only;
 it does not infer model quality or recommend train/validation splits without
 explicit split information.
 
-Auto annotate (zero-shot detection)
------------------------------------
+Auto annotate (zero-shot and custom YOLO)
+-----------------------------------------
 
 The dedicated ``Auto Annotate`` action at the bottom of the left toolbar
-(``Ctrl+Shift+Z``) opens a modal configuration dialog. Enter the classes to
-search for (comma separated; prefilled with the known label history), pick the
-open-vocabulary model and thresholds, then choose ``Apply``. The toolbar icon
-turns purple while the configuration is active; reopen the dialog to edit or
-disable it. ``Custom Model`` is visible as a disabled placeholder for a future
-user-trained-model workflow and is not available in this release.
+(``Ctrl+Shift+Z``) opens a modal configuration dialog. ``Zero-shot Detection``
+accepts comma-separated class prompts, an open-vocabulary model, and box/text
+thresholds. ``Custom YOLO Model`` accepts a trusted local Ultralytics detection
+``.pt`` checkpoint plus confidence and IoU thresholds. Selecting a checkpoint
+immediately validates it and displays its task, classes, stride, and recorded
+training size. The toolbar icon turns purple while a configuration is active;
+reopen the dialog to edit or disable it.
+
+Input size is intentionally not a user setting. When a checkpoint contains an
+``imgsz`` override, that metadata is used and aligned to the model stride; if
+it is absent, the installed Ultralytics runtime chooses its default. Source
+images may still have arbitrary dimensions: Ultralytics letterboxes them for
+inference and maps boxes back to original-image pixels. LabelImg Extended does
+not infer input size from the checkpoint filename.
 
 The same dialog contains ``Batch Annotate`` for processing every unlabeled
 image with the displayed settings. It asks for confirmation after calculating
@@ -145,16 +153,33 @@ annotation interface to prevent concurrent dataset changes. Cancelling waits
 for the current inference to exit; the interface is restored only after the
 worker thread has finished.
 
-The optional dependencies are not installed with the base app. From any
-working directory, install the tested detector dependency set with::
+The optional dependencies are not installed with the base app. For zero-shot
+detection, install the tested detector dependency set with::
 
     python -m pip install torch "transformers==4.41.2" pillow
+
+For trusted local Ultralytics YOLO models, install::
+
+    python -m pip install "ultralytics>=8.3.185,<9"
+
+or, from a source checkout::
+
+    python -m pip install ".[custom-yolo]"
+
+``torch`` and ``torchvision`` must target the same CPU/CUDA backend. If a CUDA
+torch is already installed, install its matching torchvision build from the
+PyTorch package index before installing Ultralytics; the default PyPI
+torchvision wheel may be CPU-only. Use the selector at https://pytorch.org/ for
+the pair appropriate to the machine.
 
 The first run downloads the Grounding DINO weights (~700 MB for ``tiny``)
 from the HuggingFace hub into its cache. If huggingface.co is hard to reach,
 set ``HF_ENDPOINT=https://hf-mirror.com`` before starting the app. Without
 these packages the app works normally and its status message explains what to
-install when you try to run detection.
+install when you try to run detection. A PyTorch ``.pt`` checkpoint uses pickle
+deserialization and can execute code while loading, so only select files from
+a trusted source. Ultralytics is an optional AGPL-3.0 dependency; see
+``THIRD_PARTY_NOTICES.rst`` before distributing a combined installation.
 
 YOLO class management
 ---------------------
@@ -201,8 +226,13 @@ Install from GitHub
     python -m pip install "git+https://github.com/Whale-Yu/labelimg-extended.git@main"
     labelimgx
 
-For reproducible installations, prefer a release tag such as ``v1.8.6.post24``
+For reproducible installations, prefer a release tag such as ``v1.8.6.post25``
 instead of ``main`` once the tag has been published.
+
+To install the tagged app and Custom YOLO runtime together (after installing a
+matching torch/torchvision pair), use::
+
+    python -m pip install "labelimg-extended[custom-yolo] @ git+https://github.com/Whale-Yu/labelimg-extended.git@v1.8.6.post25"
 
 The project is based on the archived `HumanSignal/labelImg
 <https://github.com/HumanSignal/labelImg>`_ repository and retains its MIT

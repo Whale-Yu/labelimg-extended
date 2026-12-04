@@ -57,7 +57,8 @@ from libs.auto_annotate import (
     AI_BOX_FILL_COLOR, AI_BOX_LINE_COLOR, AutoAnnotateWorker,
     BatchAutoAnnotateWorker, build_proposal_records)
 from libs.auto_annotate_panel import (
-    AutoAnnotateConfigDialog, BatchAnnotateProgressDialog)
+    MODE_CUSTOM_YOLO, MODE_ZERO_SHOT, AutoAnnotateConfigDialog,
+    BatchAnnotateProgressDialog)
 from libs.annotation_review import (
     PENDING_SUFFIX, is_pending, mark_pending, mark_reviewed,
     pending_annotation_path, pending_details, remove_pending_record)
@@ -220,12 +221,17 @@ class MainWindow(QMainWindow, WindowMixin):
             settings.get(SETTING_AUTO_ANNOTATE_MODEL, u'tiny'))
         if saved_auto_model not in (u'tiny', u'base'):
             saved_auto_model = u'tiny'
+        saved_auto_mode = ustr(settings.get(
+            SETTING_AUTO_ANNOTATE_MODE, MODE_ZERO_SHOT))
+        if saved_auto_mode not in (MODE_ZERO_SHOT, MODE_CUSTOM_YOLO):
+            saved_auto_mode = MODE_ZERO_SHOT
         self.auto_annotate_configured = False
         self.auto_annotate_running = False
         self.auto_annotate_cancel_requested = False
         self.auto_annotate_terminal_received = False
         self.auto_review_pending = False
         self.auto_annotate_params = {
+            'mode': saved_auto_mode,
             'classes': [],
             'model': saved_auto_model,
             'box_threshold': float(settings.get(
@@ -234,6 +240,12 @@ class MainWindow(QMainWindow, WindowMixin):
             'text_threshold': float(settings.get(
                 SETTING_AUTO_ANNOTATE_TEXT_THRESHOLD,
                 DEFAULT_TEXT_THRESHOLD)),
+            'custom_model_path': ustr(settings.get(
+                SETTING_AUTO_ANNOTATE_CUSTOM_MODEL_PATH, u'')),
+            'confidence_threshold': float(settings.get(
+                SETTING_AUTO_ANNOTATE_CONFIDENCE_THRESHOLD, 0.25)),
+            'iou_threshold': float(settings.get(
+                SETTING_AUTO_ANNOTATE_IOU_THRESHOLD, 0.70)),
         }
         self.auto_annotate_dialog = AutoAnnotateConfigDialog(self)
         self.batch_progress_dialog = BatchAnnotateProgressDialog(self)
@@ -1033,24 +1045,59 @@ class MainWindow(QMainWindow, WindowMixin):
             action.setStatusTip(tip)
 
     def apply_auto_annotate_config(self, params):
-        clean_classes, _prompts = parse_classes(params.get('classes', []))
+        mode = ustr(params.get('mode', MODE_ZERO_SHOT))
+        if mode not in (MODE_ZERO_SHOT, MODE_CUSTOM_YOLO):
+            mode = MODE_ZERO_SHOT
+        if mode == MODE_CUSTOM_YOLO:
+            raw_classes = params.get('classes', [])
+            if isinstance(raw_classes, str):
+                raw_classes = [raw_classes]
+            clean_classes = [
+                ustr(class_name).strip() for class_name in raw_classes
+                if ustr(class_name).strip()
+            ]
+            custom_model_path = os.path.abspath(ustr(
+                params.get('custom_model_path', u'')).strip())
+            if (not os.path.isfile(custom_model_path) or
+                    os.path.splitext(custom_model_path)[1].lower() != '.pt'):
+                self.set_auto_annotate_status(
+                    u'Choose a valid trusted local YOLO .pt model.',
+                    'warning')
+                return False
+        else:
+            clean_classes, _prompts = parse_classes(
+                params.get('classes', []))
+            custom_model_path = ustr(
+                params.get('custom_model_path', u'')).strip()
         if not clean_classes:
+            return False
+        if len({class_name.lower() for class_name in clean_classes}) != \
+                len(clean_classes):
+            self.set_auto_annotate_status(
+                u'Model class names must be unique.', 'warning')
             return False
         model = ustr(params.get('model', u'tiny'))
         if model not in (u'tiny', u'base'):
             model = u'tiny'
         self.auto_annotate_params = {
+            'mode': mode,
             'classes': clean_classes,
             'model': model,
             'box_threshold': float(params.get(
                 'box_threshold', DEFAULT_BOX_THRESHOLD)),
             'text_threshold': float(params.get(
                 'text_threshold', DEFAULT_TEXT_THRESHOLD)),
+            'custom_model_path': custom_model_path,
+            'confidence_threshold': float(params.get(
+                'confidence_threshold', 0.25)),
+            'iou_threshold': float(params.get('iou_threshold', 0.70)),
         }
         self.auto_annotate_configured = True
         self.update_auto_annotate_controls()
         self.set_auto_annotate_status(
-            u'Auto annotate configured.', 'success')
+            (u'Custom YOLO annotation configured.'
+             if mode == MODE_CUSTOM_YOLO else
+             u'Zero-shot annotation configured.'), 'success')
         return True
 
     def disable_auto_annotate_config(self):
@@ -1128,7 +1175,9 @@ class MainWindow(QMainWindow, WindowMixin):
             return
         if not params.get('classes'):
             self.set_auto_annotate_status(
-                u'Enter at least one class to detect.', 'warning')
+                (u'The custom YOLO model has no readable classes.'
+                 if params.get('mode') == MODE_CUSTOM_YOLO else
+                 u'Enter at least one class to detect.'), 'warning')
             return
         if not self.sync_yolo_classes_for_auto_annotate():
             return
@@ -1136,6 +1185,7 @@ class MainWindow(QMainWindow, WindowMixin):
         # ordinary editable shapes immediately.
         self.clear_auto_annotations()
         self._auto_annotate_target_path = self.file_path
+        self._auto_annotate_backend = params.get('mode', MODE_ZERO_SHOT)
         self.auto_annotate_running = True
         self.auto_annotate_cancel_requested = False
         self.auto_annotate_terminal_received = False
@@ -1146,7 +1196,11 @@ class MainWindow(QMainWindow, WindowMixin):
             self.file_path, params['classes'],
             box_threshold=params['box_threshold'],
             text_threshold=params['text_threshold'],
-            model=params['model'])
+            model=params['model'],
+            mode=params.get('mode', MODE_ZERO_SHOT),
+            custom_model_path=params.get('custom_model_path', u''),
+            confidence_threshold=params.get('confidence_threshold', 0.25),
+            iou_threshold=params.get('iou_threshold', 0.70))
         self.auto_annotate_worker.moveToThread(self.auto_annotate_thread)
         self.auto_annotate_thread.started.connect(
             self.auto_annotate_worker.run)
@@ -1227,7 +1281,10 @@ class MainWindow(QMainWindow, WindowMixin):
                 u'Choose one Save Directory first.', 'error')
             return
 
-        clean_classes, _prompts = parse_classes(params['classes'])
+        if params.get('mode') == MODE_CUSTOM_YOLO:
+            clean_classes = list(params['classes'])
+        else:
+            clean_classes, _prompts = parse_classes(params['classes'])
         label_dir = next(iter(label_dirs))
         classes_path = os.path.join(label_dir, 'classes.txt')
         if os.path.isfile(classes_path):
@@ -1252,9 +1309,14 @@ class MainWindow(QMainWindow, WindowMixin):
                     'error')
                 return
             batch_classes = []
-        for class_name in clean_classes:
-            if class_name not in batch_classes:
-                batch_classes.append(class_name)
+        # The Custom YOLO worker reloads the checkpoint and merges its current
+        # native class names before writing the first label.  Do not seed that
+        # mapping from dialog metadata here: the file may have been replaced
+        # after configuration, and stale names must not leak into classes.txt.
+        if params.get('mode') != MODE_CUSTOM_YOLO:
+            for class_name in clean_classes:
+                if class_name not in batch_classes:
+                    batch_classes.append(class_name)
 
         answer = QMessageBox.question(
             self, u'Batch Annotate',
@@ -1272,7 +1334,12 @@ class MainWindow(QMainWindow, WindowMixin):
                 tasks, clean_classes, class_list=batch_classes,
                 box_threshold=params['box_threshold'],
                 text_threshold=params['text_threshold'],
-                model=params['model'])
+                model=params['model'],
+                mode=params.get('mode', MODE_ZERO_SHOT),
+                custom_model_path=params.get('custom_model_path', u''),
+                confidence_threshold=params.get(
+                    'confidence_threshold', 0.25),
+                iou_threshold=params.get('iou_threshold', 0.70))
             batch_worker.moveToThread(batch_thread)
         except Exception as error:
             if batch_worker is not None:
@@ -1487,7 +1554,11 @@ class MainWindow(QMainWindow, WindowMixin):
             self._add_editable_auto_shape(record)
         self.set_dirty()
         if not self.save_current_as_ai_pending({
-                'source': 'single-auto-annotate',
+                'source': (
+                    'single-custom-yolo'
+                    if getattr(self, '_auto_annotate_backend',
+                               MODE_ZERO_SHOT) == MODE_CUSTOM_YOLO
+                    else 'single-auto-annotate'),
                 'boxes': len(self.canvas.shapes),
                 'detected_boxes': len(records),
         }):
@@ -2623,6 +2694,14 @@ class MainWindow(QMainWindow, WindowMixin):
             self.auto_annotate_params['text_threshold']
         settings[SETTING_AUTO_ANNOTATE_MODEL] = \
             self.auto_annotate_params['model']
+        settings[SETTING_AUTO_ANNOTATE_MODE] = \
+            self.auto_annotate_params['mode']
+        settings[SETTING_AUTO_ANNOTATE_CUSTOM_MODEL_PATH] = \
+            self.auto_annotate_params['custom_model_path']
+        settings[SETTING_AUTO_ANNOTATE_CONFIDENCE_THRESHOLD] = \
+            self.auto_annotate_params['confidence_threshold']
+        settings[SETTING_AUTO_ANNOTATE_IOU_THRESHOLD] = \
+            self.auto_annotate_params['iou_threshold']
         settings.save()
 
     def load_recent(self, filename):

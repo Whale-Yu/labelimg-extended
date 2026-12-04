@@ -107,6 +107,13 @@ setup(
         # Zero-shot auto-annotate; see
         # requirements/requirements-auto-annotate.txt for details.
         'auto-annotate': ['torch', 'transformers==4.41.2', 'pillow'],
+        # Trusted local Ultralytics YOLO ``.pt`` detection models.  Keep this
+        # optional because the runtime is substantially larger than LabelImg.
+        'custom-yolo': ['ultralytics>=8.3.185,<9'],
+        'all-auto-annotate': [
+            'torch', 'transformers==4.41.2', 'pillow',
+            'ultralytics>=8.3.185,<9',
+        ],
     },
     license_files=[
         'LICENSE',

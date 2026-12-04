@@ -1,6 +1,23 @@
 History
 =======
 
+1.8.6.post25
+------------
+
+* Enabled trusted local Ultralytics YOLO ``.pt`` detection models in Auto
+  Annotate, with model browsing, immediate task/class/stride/version metadata,
+  confidence and IoU thresholds, and the existing editable AI Pending review
+  workflow for both current-image and batch annotation.
+* Removed input size from user configuration. Custom YOLO inference reads
+  checkpoint ``imgsz`` metadata when present and otherwise lets Ultralytics use
+  its runtime default; filenames are never parsed for model settings.
+* Mapped model outputs to YOLO dataset IDs by class name and merged the complete
+  model class list into ``classes.txt`` before a batch writes its first label.
+  Unknown output classes now fail safely instead of producing out-of-range IDs.
+* Added a fingerprinted lazy model cache, detect-only checkpoint validation,
+  actionable optional-dependency errors, and explicit trusted-checkpoint and
+  Ultralytics AGPL-3.0 notices.
+
 1.8.6.post24
 ------------
 

@@ -1,0 +1,9 @@
+# Optional runtime for trusted local Ultralytics YOLO detection checkpoints.
+# Install with:
+#   python -m pip install -r requirements/requirements-custom-yolo.txt
+#
+# Ultralytics installs its own OpenCV/torchvision/runtime dependencies.  If a
+# project needs a specific CUDA build, install matching torch and torchvision
+# builds first, then install this file.
+
+ultralytics>=8.3.185,<9

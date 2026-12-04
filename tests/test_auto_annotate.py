@@ -121,6 +121,29 @@ class TestAutoAnnotateWorker(TestCase):
         worker.run()
         self.assertEqual(cancelled, [True])
 
+    def test_custom_yolo_routes_thresholds_to_loaded_detector(self):
+        detector = mock.Mock()
+        detector.detect.return_value = [DETECTIONS[0]]
+        worker = AutoAnnotateWorker(
+            'image.jpg', [], mode='custom_yolo',
+            custom_model_path='trusted.pt',
+            confidence_threshold=0.37, iou_threshold=0.61)
+        finished = []
+        failures = []
+        worker.finished.connect(finished.append)
+        worker.failed.connect(failures.append)
+
+        with mock.patch(
+                'libs.auto_annotate._load_custom_yolo_model',
+                return_value=detector) as load_model:
+            worker.run()
+
+        load_model.assert_called_once_with(
+            'trusted.pt', confidence_threshold=0.37, iou_threshold=0.61)
+        detector.detect.assert_called_once_with('image.jpg')
+        self.assertEqual(finished, [[DETECTIONS[0]]])
+        self.assertEqual(failures, [])
+
 
 class TestBatchAutoAnnotateWorker(TestCase):
 
@@ -216,6 +239,94 @@ class TestBatchAutoAnnotateWorker(TestCase):
                 os.path.getsize(pending_annotation_path(annotation_path)), 0)
             self.assertTrue(is_pending(annotation_path))
 
+    def test_custom_yolo_merges_native_classes_before_first_label(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            image_path = os.path.join(root_dir, 'custom.png')
+            annotation_path = os.path.join(
+                root_dir, 'labels', 'custom.txt')
+            image = QImage(100, 80, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+
+            detector = mock.Mock()
+            detector.class_names = ['Fixed_Wing_UAV']
+            detector.detect.return_value = [{
+                'label': 'Fixed_Wing_UAV',
+                'score': 0.91,
+                'box': [10, 12, 60, 50],
+            }]
+            worker = BatchAutoAnnotateWorker(
+                [{'image_path': image_path,
+                  'annotation_path': annotation_path}],
+                [], class_list=['existing'], mode='custom_yolo',
+                custom_model_path='trusted.pt',
+                confidence_threshold=0.31, iou_threshold=0.64)
+            finished = []
+            worker.finished.connect(finished.append)
+
+            with mock.patch(
+                    'libs.auto_annotate._load_custom_yolo_model',
+                    return_value=detector) as load_model:
+                worker.run()
+
+            load_model.assert_called_once_with(
+                'trusted.pt', confidence_threshold=0.31,
+                iou_threshold=0.64)
+            detector.detect.assert_called_once_with(image_path)
+            self.assertEqual(len(finished), 1)
+            self.assertEqual(finished[0]['failed'], [])
+            self.assertEqual(
+                finished[0]['classes'], ['existing', 'Fixed_Wing_UAV'])
+            with open(os.path.join(
+                    root_dir, 'labels', 'classes.txt')) as stream:
+                self.assertEqual(
+                    stream.read(), 'existing\nFixed_Wing_UAV\n')
+            with open(pending_annotation_path(annotation_path)) as stream:
+                self.assertTrue(stream.read().startswith(
+                    '1 0.350000 0.387500 '))
+            self.assertEqual(
+                pending_details(annotation_path)['source'],
+                'batch-custom-yolo')
+
+    def test_custom_yolo_rejects_output_outside_native_class_mapping(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            image_path = os.path.join(root_dir, 'unknown.png')
+            annotation_path = os.path.join(
+                root_dir, 'labels', 'unknown.txt')
+            image = QImage(40, 30, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(image_path))
+
+            detector = mock.Mock()
+            detector.class_names = ['Fixed_Wing_UAV']
+            detector.detect.return_value = [{
+                'label': 'unexpected',
+                'score': 0.8,
+                'box': [2, 3, 20, 18],
+            }]
+            worker = BatchAutoAnnotateWorker(
+                [{'image_path': image_path,
+                  'annotation_path': annotation_path}],
+                [], mode='custom_yolo', custom_model_path='trusted.pt')
+            finished = []
+            worker.finished.connect(finished.append)
+
+            with mock.patch(
+                    'libs.auto_annotate._load_custom_yolo_model',
+                    return_value=detector):
+                worker.run()
+
+            self.assertEqual(len(finished), 1)
+            self.assertEqual(len(finished[0]['failed']), 1)
+            self.assertIn(
+                'outside the validated class mapping',
+                finished[0]['failed'][0]['error'])
+            self.assertFalse(os.path.exists(
+                pending_annotation_path(annotation_path)))
+            with open(os.path.join(
+                    root_dir, 'labels', 'classes.txt')) as stream:
+                self.assertEqual(stream.read(), 'Fixed_Wing_UAV\n')
+
 
 class TestMainWindowAutoAnnotateFlow(TestCase):
     """End-to-end approval flow with the real MainWindow (headless).
@@ -298,6 +409,108 @@ class TestMainWindowAutoAnnotateFlow(TestCase):
         self.win.add_label(shape)
         self.win.set_dirty()
         return shape
+
+    def _custom_params(self):
+        model_path = os.path.join(self.root_dir.name, 'trusted.pt')
+        with open(model_path, 'wb') as stream:
+            stream.write(b'trusted-test-checkpoint')
+        return {
+            'mode': 'custom_yolo',
+            'classes': ['Fixed_Wing_UAV'],
+            'model': 'tiny',
+            'box_threshold': 0.35,
+            'text_threshold': 0.25,
+            'custom_model_path': model_path,
+            'confidence_threshold': 0.33,
+            'iou_threshold': 0.62,
+        }
+
+    def test_main_window_applies_and_routes_custom_yolo_single_config(self):
+        params = self._custom_params()
+        self.assertTrue(self.win.apply_auto_annotate_config(params))
+        self.assertEqual(self.win.auto_annotate_params, params)
+
+        detector = mock.Mock()
+        detector.detect.return_value = [{
+            'label': 'Fixed_Wing_UAV',
+            'score': 0.92,
+            'box': [10, 12, 60, 50],
+        }]
+        constructor_calls = []
+
+        def create_worker(*args, **kwargs):
+            constructor_calls.append((args, kwargs))
+            return AutoAnnotateWorker(*args, **kwargs)
+
+        with mock.patch(
+                'labelImg.AutoAnnotateWorker', side_effect=create_worker), \
+                mock.patch(
+                    'libs.auto_annotate._load_custom_yolo_model',
+                    return_value=detector):
+            self.win.auto_run_button.click()
+            thread = self.win.auto_annotate_thread
+            self.assertIsNotNone(thread)
+            loop = QEventLoop()
+            thread.finished.connect(loop.quit)
+            QTimer.singleShot(3000, loop.quit)
+            loop.exec_()
+
+        self.assertEqual(len(constructor_calls), 1)
+        args, kwargs = constructor_calls[0]
+        self.assertEqual(args, (self.image_path, ['Fixed_Wing_UAV']))
+        self.assertEqual(kwargs['mode'], 'custom_yolo')
+        self.assertEqual(kwargs['custom_model_path'],
+                         params['custom_model_path'])
+        self.assertEqual(kwargs['confidence_threshold'], 0.33)
+        self.assertEqual(kwargs['iou_threshold'], 0.62)
+        detector.detect.assert_called_once_with(self.image_path)
+        self.assertEqual(
+            [shape.label for shape in self.win.canvas.shapes],
+            ['Fixed_Wing_UAV'])
+
+    def test_main_window_routes_custom_yolo_batch_config(self):
+        params = self._custom_params()
+        self.assertTrue(self.win.apply_auto_annotate_config(params))
+        self.win.m_img_list = [self.image_path]
+
+        detector = mock.Mock()
+        detector.class_names = ['Fixed_Wing_UAV']
+        detector.detect.return_value = [{
+            'label': 'Fixed_Wing_UAV',
+            'score': 0.89,
+            'box': [8, 9, 40, 35],
+        }]
+        constructor_calls = []
+
+        def create_worker(*args, **kwargs):
+            constructor_calls.append((args, kwargs))
+            return BatchAutoAnnotateWorker(*args, **kwargs)
+
+        with mock.patch(
+                'labelImg.QMessageBox.question',
+                return_value=QMessageBox.Yes), \
+                mock.patch(
+                    'labelImg.BatchAutoAnnotateWorker',
+                    side_effect=create_worker), \
+                mock.patch(
+                    'libs.auto_annotate._load_custom_yolo_model',
+                    return_value=detector):
+            self.win.run_configured_batch_auto_annotate()
+            thread = self.win.auto_annotate_thread
+            self.assertIsNotNone(thread)
+            loop = QEventLoop()
+            thread.finished.connect(loop.quit)
+            QTimer.singleShot(3000, loop.quit)
+            loop.exec_()
+
+        self.assertEqual(len(constructor_calls), 1)
+        _args, kwargs = constructor_calls[0]
+        self.assertEqual(kwargs['mode'], 'custom_yolo')
+        self.assertEqual(kwargs['custom_model_path'],
+                         params['custom_model_path'])
+        self.assertEqual(kwargs['confidence_threshold'], 0.33)
+        self.assertEqual(kwargs['iou_threshold'], 0.62)
+        self.assertTrue(is_pending(os.path.join(self.label_dir, 'a.txt')))
 
     def test_detection_becomes_editable_pending_then_image_is_approved(self):
         self._run_detection_and_wait()

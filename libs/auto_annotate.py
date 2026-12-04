@@ -25,6 +25,9 @@ from libs.shape import Shape
 from libs.zero_shot_detector import (
     DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD, ZeroShotDetectorError,
     _load_model, detect_objects)
+from libs.custom_yolo_detector import (
+    DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_IOU_THRESHOLD,
+    CustomYoloDetectorError, _load_model as _load_custom_yolo_model)
 from libs.annotation_review import mark_pending, pending_annotation_path
 
 # Pending AI boxes intentionally use one color independent of their class.
@@ -48,13 +51,19 @@ class AutoAnnotateWorker(QObject):
     def __init__(self, image_path, classes,
                  box_threshold=DEFAULT_BOX_THRESHOLD,
                  text_threshold=DEFAULT_TEXT_THRESHOLD,
-                 model='tiny'):
+                 model='tiny', mode='zero_shot', custom_model_path='',
+                 confidence_threshold=DEFAULT_CONFIDENCE_THRESHOLD,
+                 iou_threshold=DEFAULT_IOU_THRESHOLD):
         super(AutoAnnotateWorker, self).__init__()
         self.image_path = image_path
-        self.classes = list(classes)
+        self.classes = list(classes or [])
         self.box_threshold = box_threshold
         self.text_threshold = text_threshold
         self.model = model
+        self.mode = mode
+        self.custom_model_path = custom_model_path
+        self.confidence_threshold = confidence_threshold
+        self.iou_threshold = iou_threshold
         self._cancel_requested = False
 
     def cancel(self):
@@ -66,27 +75,41 @@ class AutoAnnotateWorker(QObject):
             if self._cancel_requested:
                 self.cancelled.emit()
                 return
-            # Load the model first so the panel can show a meaningful
-            # "loading model" status while weights download/initialize.
-            self.status.emit(
-                u'Loading zero-shot model (first run downloads weights)…')
-            _load_model(self.model)
+            # Load the model first so the UI can show a meaningful status
+            # while weights initialize (or download for zero-shot mode).
+            if self.mode == 'custom_yolo':
+                self.status.emit(u'Loading custom YOLO model…')
+                detector = _load_custom_yolo_model(
+                    self.custom_model_path,
+                    confidence_threshold=self.confidence_threshold,
+                    iou_threshold=self.iou_threshold)
+            else:
+                self.status.emit(
+                    u'Loading zero-shot model (first run downloads weights)…')
+                _load_model(self.model)
+                detector = None
             if self._cancel_requested:
                 self.cancelled.emit()
                 return
             self.status.emit(u'Detecting objects…')
-            detections = detect_objects(
-                self.image_path, self.classes,
-                box_threshold=self.box_threshold,
-                text_threshold=self.text_threshold,
-                model=self.model)
+            if detector is not None:
+                detections = detector.detect(self.image_path)
+            else:
+                detections = detect_objects(
+                    self.image_path, self.classes,
+                    box_threshold=self.box_threshold,
+                    text_threshold=self.text_threshold,
+                    model=self.model)
             if self._cancel_requested:
                 self.cancelled.emit()
                 return
-        except ZeroShotDetectorError as error:
+        except (ZeroShotDetectorError, CustomYoloDetectorError) as error:
             self.failed.emit(str(error))
         except Exception as error:
-            self.failed.emit(u'Zero-shot detection failed: {}'.format(error))
+            backend = (u'Custom YOLO' if self.mode == 'custom_yolo'
+                       else u'Zero-shot')
+            self.failed.emit(u'{} detection failed: {}'.format(
+                backend, error))
         else:
             self.finished.emit(detections)
 
@@ -103,24 +126,32 @@ class BatchAutoAnnotateWorker(QObject):
     def __init__(self, tasks, classes, class_list=None,
                  box_threshold=DEFAULT_BOX_THRESHOLD,
                  text_threshold=DEFAULT_TEXT_THRESHOLD,
-                 model='tiny'):
+                 model='tiny', mode='zero_shot', custom_model_path='',
+                 confidence_threshold=DEFAULT_CONFIDENCE_THRESHOLD,
+                 iou_threshold=DEFAULT_IOU_THRESHOLD):
         super(BatchAutoAnnotateWorker, self).__init__()
         self.tasks = list(tasks)
         # ``classes`` are the prompts to detect. ``class_list`` is the stable
         # YOLO id mapping and may also contain classes not requested in this
         # run; keeping them separate avoids detecting every historical class.
-        self.classes = list(classes)
-        self.class_list = list(class_list if class_list is not None else classes)
+        self.classes = list(classes or [])
+        self.class_list = list(
+            class_list if class_list is not None else (classes or []))
         self.box_threshold = box_threshold
         self.text_threshold = text_threshold
         self.model = model
+        self.mode = mode
+        self.custom_model_path = custom_model_path
+        self.confidence_threshold = confidence_threshold
+        self.iou_threshold = iou_threshold
         self._cancel_requested = False
 
     def cancel(self):
         self._cancel_requested = True
 
     @staticmethod
-    def _write_yolo(annotation_path, detections, classes, image_size):
+    def _write_yolo(annotation_path, detections, classes, image_size,
+                    source='batch-auto-annotate'):
         width, height = image_size
         label_dir = os.path.dirname(os.path.abspath(annotation_path))
         if not os.path.isdir(label_dir):
@@ -130,7 +161,9 @@ class BatchAutoAnnotateWorker(QObject):
         for detection in detections:
             label = detection['label']
             if label not in classes:
-                classes.append(label)
+                raise ValueError(
+                    'Detector returned class {!r} outside the validated '
+                    'class mapping.'.format(label))
             class_index = classes.index(label)
             x1, y1, x2, y2 = detection['box']
             x_center = ((x1 + x2) / 2.0) / width
@@ -147,7 +180,7 @@ class BatchAutoAnnotateWorker(QObject):
             with os.fdopen(file_descriptor, 'w', encoding='utf-8') as stream:
                 stream.writelines(lines)
             mark_pending(annotation_path, {
-                'source': 'batch-auto-annotate',
+                'source': source,
                 'boxes': len(detections),
                 'ai_shape_indices': list(range(len(detections))),
             })
@@ -173,16 +206,38 @@ class BatchAutoAnnotateWorker(QObject):
     def run(self):
         result = {'completed': [], 'failed': []}
         total = len(self.tasks)
+        detector = None
         try:
-            self.status.emit(
-                u'Loading zero-shot model for batch annotation…')
-            _load_model(self.model)
+            if self.mode == 'custom_yolo':
+                self.status.emit(
+                    u'Loading custom YOLO model for batch annotation…')
+                detector = _load_custom_yolo_model(
+                    self.custom_model_path,
+                    confidence_threshold=self.confidence_threshold,
+                    iou_threshold=self.iou_threshold)
+                self.classes = list(detector.class_names)
+                if not self.classes:
+                    raise CustomYoloDetectorError(
+                        'The custom YOLO model has no readable classes.')
+            else:
+                self.status.emit(
+                    u'Loading zero-shot model for batch annotation…')
+                _load_model(self.model)
             from PIL import Image
+        except (ZeroShotDetectorError, CustomYoloDetectorError) as error:
+            self.failed.emit(str(error))
+            return
         except Exception as error:
             self.failed.emit(u'Batch auto annotation failed: {}'.format(error))
             return
 
         classes = list(self.class_list)
+        # Model IDs are never written directly.  Merge the model's complete
+        # native name mapping before the first label so every emitted YOLO ID
+        # is already valid in classes.txt.
+        for class_name in self.classes:
+            if class_name not in classes:
+                classes.append(class_name)
         label_dirs = {
             os.path.dirname(os.path.abspath(task['annotation_path']))
             for task in self.tasks
@@ -208,15 +263,20 @@ class BatchAutoAnnotateWorker(QObject):
                 u'Batch {}/{}: {}'.format(index, total,
                                            os.path.basename(image_path)))
             try:
-                detections = detect_objects(
-                    image_path, self.classes,
-                    box_threshold=self.box_threshold,
-                    text_threshold=self.text_threshold,
-                    model=self.model)
+                if detector is not None:
+                    detections = detector.detect(image_path)
+                else:
+                    detections = detect_objects(
+                        image_path, self.classes,
+                        box_threshold=self.box_threshold,
+                        text_threshold=self.text_threshold,
+                        model=self.model)
                 with Image.open(image_path) as image:
                     image_size = image.size
                 self._write_yolo(
-                    annotation_path, detections, classes, image_size)
+                    annotation_path, detections, classes, image_size,
+                    source=('batch-custom-yolo' if detector is not None
+                            else 'batch-auto-annotate'))
                 result['completed'].append({
                     'image_path': image_path,
                     'annotation_path': annotation_path,
