@@ -1,6 +1,18 @@
 History
 =======
 
+1.8.6.post24
+------------
+
+* Fixed ``Delete RectBox`` crashing with ``list.remove(x): x not in list``
+  after switching from a selected annotation to an empty or reloaded image.
+* Cleared selection, hover, copy-shadow, and visibility state whenever canvas
+  contents are reset or replaced, preventing objects from leaking across
+  images.
+* Made rectangle deletion idempotent and side-effect free when no current
+  shape exists: repeated Delete presses no longer mark the image dirty or
+  remove an unrelated label-list item.
+
 1.8.6.post23
 ------------
 

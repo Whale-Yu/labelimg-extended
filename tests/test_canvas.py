@@ -253,6 +253,53 @@ class TestCanvasRectangleResize(unittest.TestCase):
         self.assertIsNone(self.canvas.select_shape_point(QPointF(120, 60)))
         self.assertIsNone(self.canvas.selected_shape)
 
+    def test_delete_with_orphan_selection_is_idempotent(self):
+        orphan = self.make_rectangle(130, 20, 180, 70)
+        orphan.selected = True
+        self.canvas.selected_shape = orphan
+        self.canvas.h_shape = orphan
+        self.canvas.h_edge = 1
+        selection_events = []
+        self.canvas.selectionChanged.connect(selection_events.append)
+
+        self.assertIsNone(self.canvas.delete_selected())
+        self.assertEqual(self.canvas.shapes, [self.shape])
+        self.assertIsNone(self.canvas.selected_shape)
+        self.assertFalse(orphan.selected)
+        self.assertIsNone(self.canvas.h_shape)
+        self.assertIsNone(self.canvas.h_edge)
+        self.assertEqual(selection_events, [False])
+
+        self.assertIsNone(self.canvas.delete_selected())
+        self.assertEqual(selection_events, [False])
+
+    def test_replacing_canvas_content_clears_old_selection(self):
+        self.canvas.select_shape(self.shape)
+        self.canvas.selected_shape_copy = self.shape.copy()
+        self.canvas.visible[self.shape] = False
+        replacement = self.make_rectangle(5, 5, 40, 40)
+
+        self.canvas.load_shapes([replacement])
+
+        self.assertIsNone(self.canvas.selected_shape)
+        self.assertFalse(self.shape.selected)
+        self.assertIsNone(self.canvas.selected_shape_copy)
+        self.assertEqual(self.canvas.shapes, [replacement])
+        self.assertEqual(self.canvas.visible, {})
+        self.assertIsNone(self.canvas.delete_selected())
+        self.assertEqual(self.canvas.shapes, [replacement])
+
+    def test_reset_state_clears_shapes_and_selection(self):
+        self.canvas.select_shape(self.shape)
+        self.canvas.selected_shape_copy = self.shape.copy()
+        self.canvas.reset_state()
+
+        self.assertIsNone(self.canvas.selected_shape)
+        self.assertIsNone(self.canvas.selected_shape_copy)
+        self.assertEqual(self.canvas.shapes, [])
+        self.assertEqual(self.canvas.visible, {})
+        self.assertIsNone(self.canvas.current)
+
     def test_release_far_from_a_clamped_edge_clears_resize_cursor(self):
         self.canvas.h_edge = 3
         self.canvas.select_shape(self.shape)

@@ -168,6 +168,60 @@ class TestMainWindow(TestCase):
                 self.win.canvas.current_cursor(), Qt.ArrowCursor)
             self.assertEqual(len(moved), 1)
 
+    def test_orphan_selection_delete_is_safe_and_does_not_mark_dirty(self):
+        valid_shape = Shape(label='valid')
+        for point in ((10, 10), (60, 10), (60, 50), (10, 50)):
+            valid_shape.add_point(QPointF(*point))
+        valid_shape.close()
+        self.win.canvas.load_shapes([valid_shape])
+        self.win.add_label(valid_shape)
+
+        orphan = Shape(label='orphan')
+        for point in ((70, 10), (110, 10), (110, 40), (70, 40)):
+            orphan.add_point(QPointF(*point))
+        orphan.close()
+        orphan.selected = True
+        self.win.canvas.selected_shape = orphan
+        self.win.actions.delete.setEnabled(True)
+        self.win.set_clean()
+
+        self.win.delete_selected_shape()
+
+        self.assertFalse(self.win.dirty)
+        self.assertEqual(self.win.canvas.shapes, [valid_shape])
+        self.assertEqual(self.win.label_list.count(), 1)
+        self.assertIn(valid_shape, self.win.shapes_to_items)
+        self.assertIsNone(self.win.canvas.selected_shape)
+        self.assertFalse(self.win.actions.delete.isEnabled())
+
+    def test_switching_to_empty_image_clears_selection_before_delete(self):
+        with tempfile.TemporaryDirectory() as image_dir:
+            first_path = os.path.join(image_dir, 'first.png')
+            second_path = os.path.join(image_dir, 'second.png')
+            for image_path in (first_path, second_path):
+                image = QImage(120, 80, QImage.Format_RGB32)
+                image.fill(0)
+                self.assertTrue(image.save(image_path))
+
+            self.assertTrue(self.win.load_file(first_path))
+            shape = Shape(label='target')
+            for point in ((10, 10), (60, 10), (60, 50), (10, 50)):
+                shape.add_point(QPointF(*point))
+            shape.close()
+            self.win.canvas.load_shapes([shape])
+            self.win.add_label(shape)
+            self.assertTrue(self.win.canvas.select_shape(shape))
+            self.assertTrue(self.win.actions.delete.isEnabled())
+
+            self.assertTrue(self.win.load_file(second_path))
+
+            self.assertIsNone(self.win.canvas.selected_shape)
+            self.assertEqual(self.win.canvas.shapes, [])
+            self.assertFalse(self.win.actions.delete.isEnabled())
+            self.win.set_clean()
+            self.win.delete_selected_shape()
+            self.assertFalse(self.win.dirty)
+
     def test_no_object_marker_persists_and_does_not_rewrite_classes(self):
         with tempfile.TemporaryDirectory() as output_dir:
             image_path = os.path.join(output_dir, 'negative.png')

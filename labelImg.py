@@ -2081,11 +2081,15 @@ class MainWindow(QMainWindow, WindowMixin):
 
     # React to canvas signals.
     def shape_selection_changed(self, selected=False):
+        shape = self.canvas.selected_shape
+        selected = bool(
+            selected and shape is not None and
+            shape in self.canvas.shapes and
+            shape in self.shapes_to_items)
         if self._no_selection_slot:
             self._no_selection_slot = False
         else:
-            shape = self.canvas.selected_shape
-            if shape:
+            if selected:
                 self.shapes_to_items[shape].setSelected(True)
             else:
                 self.label_list.clearSelection()
@@ -2151,13 +2155,15 @@ class MainWindow(QMainWindow, WindowMixin):
     def remove_label(self, shape):
         if shape is None:
             # print('rm empty label')
-            return
-        item = self.shapes_to_items[shape]
+            return False
+        item = self.shapes_to_items.pop(shape, None)
+        if item is None:
+            return False
         self.label_list.takeItem(self.label_list.row(item))
-        del self.shapes_to_items[shape]
-        del self.items_to_shapes[item]
+        self.items_to_shapes.pop(item, None)
         self.update_combo_box()
         self.update_annotation_status()
+        return True
 
     def load_labels(self, shapes):
         s = []
@@ -3130,7 +3136,11 @@ class MainWindow(QMainWindow, WindowMixin):
             self.set_dirty()
 
     def delete_selected_shape(self):
-        self.remove_label(self.canvas.delete_selected())
+        shape = self.canvas.delete_selected()
+        if shape is None:
+            self.shape_selection_changed(False)
+            return
+        self.remove_label(shape)
         self.set_dirty()
         if self.no_shapes():
             for action in self.actions.onShapesPresent:

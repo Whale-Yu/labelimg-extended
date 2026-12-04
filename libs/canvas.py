@@ -478,12 +478,16 @@ class Canvas(QWidget):
             self.finalise()
 
     def select_shape(self, shape):
+        if shape not in self.shapes:
+            self.de_select_shape()
+            return False
         self.de_select_shape()
         shape.selected = True
         self.selected_shape = shape
         self.set_hiding()
         self.selectionChanged.emit(True)
         self.update()
+        return True
 
     def select_shape_point(self, point):
         """Select the topmost resize handle or shape at ``point``."""
@@ -661,7 +665,7 @@ class Canvas(QWidget):
         return False
 
     def de_select_shape(self):
-        if self.selected_shape:
+        if self.selected_shape is not None:
             self.selected_shape.selected = False
             self.selected_shape = None
             self.set_hiding(False)
@@ -669,14 +673,23 @@ class Canvas(QWidget):
             self.update()
 
     def delete_selected(self):
-        if self.selected_shape:
-            shape = self.selected_shape
-            if self.h_shape is shape:
-                self.un_highlight()
-            self.shapes.remove(self.selected_shape)
-            self.selected_shape = None
-            self.update()
-            return shape
+        shape = self.selected_shape
+        if shape is None:
+            return None
+
+        if self.h_shape is shape:
+            self.un_highlight()
+        # Always clear the selection first.  The selected object can be stale
+        # after an image/annotation replacement, and must not survive another
+        # Delete key press even when no shape is removed.
+        self.de_select_shape()
+        if shape not in self.shapes:
+            return None
+
+        self.shapes.remove(shape)
+        self.visible.pop(shape, None)
+        self.update()
+        return shape
 
     def copy_selected_shape(self):
         if self.selected_shape:
@@ -955,6 +968,11 @@ class Canvas(QWidget):
 
     def load_pixmap(self, pixmap):
         self.un_highlight()
+        self.de_select_shape()
+        self.selected_shape_copy = None
+        self.current = None
+        self.prev_point = QPointF()
+        self.visible.clear()
         self.pixmap = pixmap
         self.shapes = []
         # Switching images discards unapproved proposals.
@@ -964,6 +982,10 @@ class Canvas(QWidget):
 
     def load_shapes(self, shapes):
         self.un_highlight()
+        self.de_select_shape()
+        self.selected_shape_copy = None
+        self.prev_point = QPointF()
+        self.visible.clear()
         self.shapes = list(shapes)
         self.current = None
         self.repaint()
@@ -992,6 +1014,14 @@ class Canvas(QWidget):
 
     def reset_state(self):
         self.un_highlight()
+        self.de_select_shape()
+        self.selected_shape_copy = None
+        self.current = None
+        self.shapes = []
+        self.visible.clear()
+        self.prev_point = QPointF()
+        self.proposals = []
+        self.highlighted_proposal = None
         self.restore_cursor()
         self.pixmap = None
         self.update()
